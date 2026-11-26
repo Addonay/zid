@@ -10,6 +10,19 @@ pub const Rect = struct {
         return x >= self.x and y >= self.y and x < self.x + self.w and y < self.y + self.h;
     }
 };
+/// Match Zed's two-row condition, evaluated independently for each pane.
+pub fn separateTabRows(enabled: bool, pinned: usize, tabs: usize, extra_unpinned: bool) bool {
+    return enabled and pinned > 0 and (pinned < tabs or extra_unpinned);
+}
+
+test "separate tab rows require pinned and unpinned items" {
+    try std.testing.expect(!separateTabRows(false, 1, 2, false));
+    try std.testing.expect(!separateTabRows(true, 0, 2, false));
+    try std.testing.expect(!separateTabRows(true, 2, 2, false));
+    try std.testing.expect(separateTabRows(true, 1, 2, false));
+    try std.testing.expect(separateTabRows(true, 2, 2, true));
+}
+
 pub const Layout = struct {
     tree: zafi.Tree,
     root: zafi.NodeId,
@@ -25,6 +38,9 @@ pub const Layout = struct {
     panel_width: f32 = -1,
     panel_right: bool = false,
     status_visible: bool = true,
+    /// Absolute geometry of the pane currently being rendered or hit-tested.
+    pane_override: ?Rect = null,
+    pane_tab_height: f32 = 32,
     pub fn configure(self: *Layout, panel_right: bool, status_visible: bool) !void {
         if (self.panel_right == panel_right and self.status_visible == status_visible) return;
         try self.tree.set_style(self.body, .{ .flex_direction = if (panel_right) .row_reverse else .row, .flex_grow = 1, .min_size = .{ .width = .length(0), .height = .length(0) } });
@@ -59,6 +75,11 @@ pub const Layout = struct {
         self.panel_width = panel;
     }
     pub fn rect(self: *Layout, id: zafi.NodeId) !Rect {
+        if (self.pane_override) |pane| {
+            const tab_height = @min(@max(pane.h, 0), self.pane_tab_height);
+            if (id == self.tabs) return .{ .x = pane.x, .y = pane.y, .w = pane.w, .h = tab_height };
+            if (id == self.editor) return .{ .x = pane.x, .y = pane.y + tab_height, .w = pane.w, .h = @max(0, pane.h - tab_height) };
+        }
         const l = try self.tree.layout_of(id);
         var result: Rect = .{ .x = l.location.x, .y = l.location.y, .w = l.size.width, .h = l.size.height };
         if (id == self.panel or id == self.pane) {
@@ -88,6 +109,26 @@ test "right docking and hidden status recompute layout at unchanged window size"
     try std.testing.expectEqual(@as(f32, 0), (try l.rect(l.status)).h);
 }
 
+test "pane override clips tab height and leaves shell geometry unchanged" {
+    var l = try Layout.init(std.testing.allocator);
+    defer l.deinit();
+    try l.resize(1000, 700, 240);
+    const root_pane = try l.rect(l.pane);
+    const panel = try l.rect(l.panel);
+    const status = try l.rect(l.status);
+    l.pane_override = .{ .x = 500, .y = 300, .w = 200, .h = 20 };
+    try std.testing.expectEqualDeep(Rect{ .x = 500, .y = 300, .w = 200, .h = 20 }, try l.rect(l.tabs));
+    try std.testing.expectEqualDeep(Rect{ .x = 500, .y = 320, .w = 200, .h = 0 }, try l.rect(l.editor));
+    try std.testing.expectEqualDeep(root_pane, try l.rect(l.pane));
+    try std.testing.expectEqualDeep(panel, try l.rect(l.panel));
+    try std.testing.expectEqualDeep(status, try l.rect(l.status));
+    l.pane_override = .{ .x = 500, .y = 300, .w = 200, .h = 100 };
+    try std.testing.expectEqualDeep(Rect{ .x = 500, .y = 300, .w = 200, .h = 32 }, try l.rect(l.tabs));
+    try std.testing.expectEqualDeep(Rect{ .x = 500, .y = 332, .w = 200, .h = 68 }, try l.rect(l.editor));
+    l.pane_override = null;
+    try std.testing.expectEqual(@as(f32, 240), (try l.rect(l.editor)).x);
+}
+
 test "shell resizes and hides project panel without overlapping status" {
     var l = try Layout.init(std.testing.allocator);
     defer l.deinit();
@@ -100,4 +141,14 @@ test "shell resizes and hides project panel without overlapping status" {
     const small = try l.rect(l.editor);
     try std.testing.expectEqual(@as(f32, 0), small.x);
     try std.testing.expectEqual(@as(f32, 640), small.w);
+}
+
+test "pane override supports a two-row tab bar" {
+    var l = try Layout.init(std.testing.allocator);
+    defer l.deinit();
+    try l.resize(800, 600, 0);
+    l.pane_override = .{ .x = 10, .y = 20, .w = 400, .h = 200 };
+    l.pane_tab_height = 64;
+    try std.testing.expectEqualDeep(Rect{ .x = 10, .y = 20, .w = 400, .h = 64 }, try l.rect(l.tabs));
+    try std.testing.expectEqualDeep(Rect{ .x = 10, .y = 84, .w = 400, .h = 136 }, try l.rect(l.editor));
 }

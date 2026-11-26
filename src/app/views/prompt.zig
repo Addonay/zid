@@ -12,6 +12,7 @@
 //! following files?" (Save all / Discard all / Cancel), and the project panel's
 //! trash/delete confirmations.
 const std = @import("std");
+const zid = @import("zid");
 const App = @import("../app.zig").App;
 const Rect = @import("../layout.zig").Rect;
 const helpers = @import("../settings_helpers.zig");
@@ -26,6 +27,7 @@ pub const Kind = union(enum) {
     /// Remove the project-panel entry at `path` (absolute).
     trash,
     delete,
+    replace_file: struct { instance: u64, expectation: zid.Workspace.SaveExpectation },
 };
 
 pub const Prompt = struct {
@@ -83,7 +85,7 @@ pub fn saveDirty(app: *App, quit: bool) void {
     var writer: std.Io.Writer = .fixed(&p.detail);
     var listed: usize = 0;
     var dirty: usize = 0;
-    for (app.workspace.documents.items) |*doc| if (doc.dirty()) {
+    for (app.workspace.documents.items) |*doc| if (doc.dirty() and @import("../workspace_actions.zig").scopeIncludesChanges(app, doc.instance_id, quit)) {
         dirty += 1;
         if (listed == 10) continue;
         const name = if (doc.path) |path| std.fs.path.basename(path) else "untitled";
@@ -120,6 +122,17 @@ pub fn remove(app: *App, absolute: []const u8, trash: bool) void {
     show(app, p);
 }
 
+pub fn replaceFile(app: *App, path: []const u8, instance: u64, expectation: zid.Workspace.SaveExpectation) !void {
+    var p: Prompt = .{ .kind = .{ .replace_file = .{ .instance = instance, .expectation = expectation } } };
+    if (path.len > p.path.len) return error.NameTooLong;
+    @memcpy(p.path[0..path.len], path);
+    p.path_len = path.len;
+    setText(&p.message, &p.message_len, "Replace {s}?", .{std.fs.path.basename(path)});
+    p.buttons = .{ "Cancel", "Replace", "" };
+    p.count = 2;
+    show(app, p);
+}
+
 pub fn isOpen(app: *const App) bool {
     return app.prompt != null;
 }
@@ -139,8 +152,15 @@ pub fn click(app: *App, mx: f32, my: f32) !void {
 fn answer(app: *App, index: usize) !void {
     const p = app.prompt orelse return;
     app.prompt = null;
-    if (index == p.cancel) return;
-    try @import("../workspace_actions.zig").promptAnswered(app, p, index);
+    if (index == p.cancel) {
+        if (p.kind == .replace_file) app.dialog = .save else @import("../workspace_windows.zig").Session.cancelClose(app);
+        return;
+    }
+    @import("../workspace_actions.zig").promptAnswered(app, p, index) catch |err| {
+        if (p.kind == .replace_file) app.dialog = .save else if (app.quitting)
+            @import("../workspace_windows.zig").Session.cancelClose(app);
+        return err;
+    };
 }
 
 /// The message renders as Markdown at `ui_font_size` (16px by default).

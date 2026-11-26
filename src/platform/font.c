@@ -1,4 +1,4 @@
-/* FreeType/HarfBuzz boundary. No SDL resources or calls live here. */
+/* FreeType, HarfBuzz, and SVG rasterization for Zid. */
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include <hb-ft.h>
@@ -20,6 +20,16 @@ int zid_font_bitmap(ZidFont*f,unsigned index,ZidBitmap*out){if(FT_Load_Glyph(f->
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+/* Zui also links NanoSVG. Keep Zid's mask-aware copy in its own namespace. */
+#define nsvg__parseXML zid_nsvg__parseXML
+#define nsvg__colors zid_nsvg__colors
+#define nsvgParse zid_nsvgParse
+#define nsvgParseFromFile zid_nsvgParseFromFile
+#define nsvgDuplicatePath zid_nsvgDuplicatePath
+#define nsvgDelete zid_nsvgDelete
+#define nsvgCreateRasterizer zid_nsvgCreateRasterizer
+#define nsvgRasterize zid_nsvgRasterize
+#define nsvgDeleteRasterizer zid_nsvgDeleteRasterizer
 #define NANOSVG_IMPLEMENTATION
 #include "../gfx/c/nanosvg.h"
 #define NANOSVGRAST_IMPLEMENTATION

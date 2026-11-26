@@ -7,7 +7,7 @@
 //! keybinding (muted); an optional small muted meta line below. Pressing a button or
 //! opening a menu hides it.
 const std = @import("std");
-const sdl = @import("sdl3");
+const ui = @import("../../platform/ui.zig");
 const App = @import("../app.zig").App;
 const Rect = @import("../layout.zig").Rect;
 
@@ -51,7 +51,7 @@ fn keyOf(tip: Tip) u64 {
 /// Milliseconds until the pending tooltip should appear, for the run loop's wait.
 pub fn pendingMs(app: *const App) ?u64 {
     if (!app.tooltip.pending) return null;
-    return delay_ms -| (sdl.timer.getMillisecondsSinceInit() -| app.tooltip.since);
+    return delay_ms -| (ui.now(app.io) -| app.tooltip.since);
 }
 
 /// Draw the tooltip (last, above everything) once its delay has passed.
@@ -63,7 +63,7 @@ pub fn finishFrame(app: *App) !void {
         s.pending = false;
         return;
     };
-    const now = sdl.timer.getMillisecondsSinceInit();
+    const now = ui.now(app.io);
     const key = keyOf(tip);
     if (key != s.key) {
         s.key = key;

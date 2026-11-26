@@ -97,8 +97,18 @@ pub fn score(m: Metadata, query: []const u8) ?Match {
     var best: ?i32 = null;
     for (fields, 0..) |field, index| {
         if (field.len > fuzzy.max_haystack or !isAscii(field)) continue;
-        if (fuzzy.match(query, field)) |fm| {
-            // Preserve field priority and keep fuzzy below every prefix match.
+        var start: usize = 0;
+        while (start < field.len) {
+            while (start < field.len and !wordByte(field[start])) : (start += 1) {}
+            var end = start;
+            while (end < field.len and wordByte(field[end])) : (end += 1) {}
+            const word = field[start..end];
+            start = end;
+            const fm = fuzzy.match(query, word) orelse continue;
+            const positions = fm.slice();
+            if (positions.len == 0) continue;
+            const span = positions[positions.len - 1] - positions[0] + 1;
+            if (span > 2 * positions.len) continue;
             const candidate = 100 + fm.score - @as(i32, @intCast(index * 4));
             best = if (best) |old| @max(old, candidate) else candidate;
         }
@@ -142,4 +152,10 @@ test "no match and oversized or non-ASCII fallback are safe" {
     try testing.expect(score(m, "zzq") == null);
     try testing.expect(score(m, "é") == null);
     try testing.expect(score(m, "abcdefghijklmnopqrstuvwxyz123456789") == null);
+}
+
+test "settings fuzzy matching stays within a word" {
+    const unrelated = Metadata{ .title = "Accessible Mode", .description = "Optimize the interface for assistive technology such as screen readers." };
+    try testing.expect(score(unrelated, "font") == null);
+    try testing.expect(score(.{ .title = "Editor Font" }, "fnt") != null);
 }

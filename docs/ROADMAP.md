@@ -29,7 +29,7 @@ adversarial Codex review before the next one starts.
 
 | # | Milestone | Contents |
 | --- | --- | --- |
-| M1 | **Shell** | Logging, settings/keymap/theme loading, SDL_GPU renderer + glyph atlas, Zed-style title bar, project panel, tab bar, editor view, status bar, basic editing, clipboard, Zig/C/Python lexer highlighting |
+| M1 | **Shell** | Logging, settings/keymap/theme loading, Zui scene rendering + sprite atlas, Zed-style title bar, project panel, tab bar, editor view, status bar, basic editing, clipboard, Zig/C/Python lexer highlighting |
 | M2 | **Text engine** | Piece tree + snapshots, bounded positional reads + background line index for huge files, read-only large-file mode, history budget, multi-cursor, find/replace in buffer |
 | M3 | **Navigation** | Command palette, fuzzy file finder, go to line, project search (worker), file watcher, external change reload |
 | M4 | **LSP** | Client, zls/clangd/ty, diagnostics, completion, hover, go-to-def, semantic tokens, format |
@@ -47,7 +47,7 @@ adversarial Codex review before the next one starts.
 
 ### M1 acceptance ledger
 
-Implemented: typed SDL_GPU renderer, bounded glyph/SVG atlas, transparent rounded
+Implemented: Zui windowing and rendering, glyph/SVG sprites, transparent rounded
 window, native caption glyphs, Zafi shell, project folders, tabs, editor and status,
 clipboard, history commands, safe-close/Save As flow, JSONC settings/keymaps, sourced
 built-in themes and Zed default fonts/icons, incremental lexers.

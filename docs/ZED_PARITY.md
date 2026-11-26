@@ -5,7 +5,7 @@ crate and behavior by behavior. Our own designs and improvements wait until pari
 reached. The database client is paused. AI features remain deferred.
 
 The rules that still apply: Zafi is pinned upstream, headless modules stay independent of
-SDL/rendering, and file operations take `std.Io`. See AGENTS.md.
+Zui/rendering, and file operations take `std.Io`. See AGENTS.md.
 
 ## Deferred Zid designs (kept, not deleted)
 
@@ -34,7 +34,7 @@ Specs written while exploring the Zed source live in `docs/zed_port/`.
 | `editor` display map | `src/editor/display_map/` | `zed_port/display_map.md` | Inlay map and an initial anchored fold map exist. Fold invalidation edits, unfolding, point/chunk/row APIs and later layers remain. Neither map drives the UI. |
 | `multi_buffer` | `src/multi_buffer/` | — | Singleton-only foundation; multiple excerpts and diff support remain. |
 | `language` (buffer, syntax map) | `src/language/` | — | Chunk types and basic iteration only; language buffers, syntax maps and highlighting remain. |
-| `gpui` | Zafi + SDL_GPU (Zid shell) | — | Shell exists. Element, action and keymap semantics are matched through Zafi rather than ported directly. |
+| `gpui` | Zui v0.4.0 + Zafi (Zid shell) | — | Native windows and scene rendering use Zui. Existing views paint through a Zui canvas and the Zid keymap controller. |
 | `workspace`, `pane`, `dock`, `status_bar` | `src/app/` | `zed_port/ui_gaps.md` | Partial. See the gap list. |
 | `project_panel`, `tab_switcher`, `file_finder`, `command_palette`, `go_to_line`, `search` | `src/app/views/`, `src/app/input/` | `zed_port/ui_gaps.md` | Partial |
 

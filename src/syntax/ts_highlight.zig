@@ -48,11 +48,11 @@ const markdown_injections: [:0]const u8 =
 /// Fenced-code info strings → zid languages with a loaded grammar.
 fn injectedLanguage(name: []const u8) ?Language {
     const map = .{
-        .{ "zig", .zig },           .{ "c", .c },              .{ "h", .c },
-        .{ "cpp", .cpp },           .{ "c++", .cpp },          .{ "cc", .cpp },
-        .{ "hpp", .cpp },           .{ "python", .python },    .{ "py", .python },
-        .{ "json", .json },        .{ "jsonc", .json },
-        .{ "markdown", .markdown }, .{ "md", .markdown },
+        .{ "zig", .zig },     .{ "c", .c },           .{ "h", .c },
+        .{ "cpp", .cpp },     .{ "c++", .cpp },       .{ "cc", .cpp },
+        .{ "hpp", .cpp },     .{ "python", .python }, .{ "py", .python },
+        .{ "json", .json },   .{ "jsonc", .json },    .{ "markdown", .markdown },
+        .{ "md", .markdown },
     };
     inline for (map) |entry| if (std.ascii.eqlIgnoreCase(name, entry[0])) return entry[1];
     return null;
@@ -134,6 +134,11 @@ pub const Layer = struct {
         self.tree = null;
         const tree = parser.parse(source.input(), null) orelse return error.ParseFailed;
         self.tree = tree;
+        errdefer {
+            tree.destroy();
+            self.tree = null;
+            self.captures.clearRetainingCapacity();
+        }
         var subs = self.subs.valueIterator();
         while (subs.next()) |sub| {
             for (sub.trees.items) |t| t.destroy();
@@ -148,21 +153,38 @@ pub const Layer = struct {
                 return a.depth > b.depth; // injected spans win equal starts
             }
         }.lessThan);
+        self.collapseOverlaps();
+    }
+
+    // Earlier captures already won overlaps in spansForRange. Resolve them
+    // once at parse time so the visible slice can seek by capture end.
+    fn collapseOverlaps(self: *Layer) void {
+        var len: usize = 0;
+        var end: u32 = 0;
+        for (self.captures.items) |raw| {
+            var capture = raw;
+            capture.start = @max(capture.start, end);
+            if (capture.end <= capture.start) continue;
+            self.captures.items[len] = capture;
+            len += 1;
+            end = capture.end;
+        }
+        self.captures.shrinkRetainingCapacity(len);
     }
 
     /// Emit line-relative spans for byte range [start, end) of the document.
-    /// Multi-line captures are clipped per line, matching the lexers' shape.
     pub fn spansForRange(self: *const Layer, start: u32, end: u32, sink: *Sink) void {
-        var prev_end: u32 = 0;
-        for (self.captures.items) |capture| {
-            if (capture.end <= start) continue;
+        if (end <= start) return;
+        const captures = self.captures.items;
+        var low: usize = 0;
+        var high = captures.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            if (captures[mid].end <= start) low = mid + 1 else high = mid;
+        }
+        for (captures[low..]) |capture| {
             if (capture.start >= end) break;
-            const s = @max(capture.start, start) - start;
-            const e = @min(capture.end, end) - start;
-            const clamped = @max(s, prev_end);
-            if (e <= clamped) continue;
-            sink.emit(clamped, e, capture.kind);
-            prev_end = e;
+            sink.emit(@max(capture.start, start) - start, @min(capture.end, end) - start, capture.kind);
         }
     }
 
@@ -213,7 +235,7 @@ pub const Layer = struct {
             var key: u8 = sub_inline;
             var g: Grammar = .{ .ts_language = ts.tree_sitter_markdown_inline(), .highlights = ts.queries.markdown_inline };
             if (region.language) |language| {
-                key = @intFromEnum(language);
+                key = @backingInt(language);
                 g = grammarOf(language) orelse continue;
             }
             const sub = try self.subFor(key, g);
@@ -500,40 +522,27 @@ fn parseAtom(pattern: []const u8) ?Atom {
 /// left plain, matching Zed's rule that unrecognized names carry no highlight.
 fn kindOf(name: []const u8) ?token.Kind {
     const table = .{
-        .{ "comment.documentation", .comment_doc }, .{ "comment.doc", .comment_doc }, .{ "string.documentation", .comment_doc },
-        .{ "comment", .comment },
-        .{ "keyword.directive", .preprocessor },     .{ "preproc", .preprocessor },   .{ "include", .preprocessor },
-        .{ "keyword.control", .keyword_control },   .{ "keyword.conditional", .keyword_control },
-        .{ "keyword.repeat", .keyword_control },    .{ "keyword.return", .keyword_control },
-        .{ "keyword.import", .keyword_control },    .{ "keyword.exception", .keyword_control },
-        .{ "keyword", .keyword },
-        .{ "string.escape", .string_escape },       .{ "string.special", .string_escape },
-        .{ "character.escape", .string_escape },    .{ "escape", .string_escape },
-        .{ "string", .string },                     .{ "character", .char },
-        .{ "float", .number },                      .{ "number", .number },
-        .{ "constant.builtin", .constant },         .{ "constant.macro", .constant },
-        .{ "constant", .constant },                 .{ "boolean", .constant },   .{ "symbol", .constant },
-        .{ "variable.builtin", .variable_special }, .{ "variable.special", .variable_special },
-        .{ "variable.member", .property },          .{ "property", .property },
-        .{ "member", .property },                   .{ "field", .property },
-        .{ "function.builtin", .builtin },          .{ "function.macro", .function },
-        .{ "function.method", .function },          .{ "function.call", .function },
-        .{ "function", .function },                 .{ "method", .function },    .{ "constructor", .type },
-        .{ "type.builtin", .type },                 .{ "type", .type },
-        .{ "module", .type },                       .{ "namespace", .type },
-        .{ "operator", .operator },
-        .{ "punctuation", .punctuation },           .{ "delimiter", .punctuation },
-        .{ "attribute", .attribute },               .{ "label", .label },
-        .{ "tag", .keyword },
-        .{ "markup.heading", .title },
-        .{ "markup.strong", .strong },              .{ "markup.italic", .emphasis },
-        .{ "markup.strikethrough", .emphasis },
-        .{ "markup.raw", .code },
-        .{ "markup.link.label", .link_text },       .{ "markup.link.text", .link_text },
-        .{ "markup.link.url", .link_uri },          .{ "markup.link.uri", .link_uri },
-        .{ "markup.link", .link_text },             .{ "markup.list", .list_marker },
-        .{ "markup.quote", .quote },
-        .{ "embedded", .code },
+        .{ "comment.documentation", .comment_doc }, .{ "comment.doc", .comment_doc },           .{ "string.documentation", .comment_doc },
+        .{ "comment", .comment },                   .{ "keyword.directive", .preprocessor },    .{ "preproc", .preprocessor },
+        .{ "include", .preprocessor },              .{ "keyword.control", .keyword_control },   .{ "keyword.conditional", .keyword_control },
+        .{ "keyword.repeat", .keyword_control },    .{ "keyword.return", .keyword_control },    .{ "keyword.import", .keyword_control },
+        .{ "keyword.exception", .keyword_control }, .{ "keyword", .keyword },                   .{ "string.escape", .string_escape },
+        .{ "string.special", .string_escape },      .{ "character.escape", .string_escape },    .{ "escape", .string_escape },
+        .{ "string", .string },                     .{ "character", .char },                    .{ "float", .number },
+        .{ "number", .number },                     .{ "constant.builtin", .constant },         .{ "constant.macro", .constant },
+        .{ "constant", .constant },                 .{ "boolean", .constant },                  .{ "symbol", .constant },
+        .{ "variable.builtin", .variable_special }, .{ "variable.special", .variable_special }, .{ "variable.member", .property },
+        .{ "property", .property },                 .{ "member", .property },                   .{ "field", .property },
+        .{ "function.builtin", .builtin },          .{ "function.macro", .function },           .{ "function.method", .function },
+        .{ "function.call", .function },            .{ "function", .function },                 .{ "method", .function },
+        .{ "constructor", .type },                  .{ "type.builtin", .type },                 .{ "type", .type },
+        .{ "module", .type },                       .{ "namespace", .type },                    .{ "operator", .operator },
+        .{ "punctuation", .punctuation },           .{ "delimiter", .punctuation },             .{ "attribute", .attribute },
+        .{ "label", .label },                       .{ "tag", .keyword },                       .{ "markup.heading", .title },
+        .{ "markup.strong", .strong },              .{ "markup.italic", .emphasis },            .{ "markup.strikethrough", .emphasis },
+        .{ "markup.raw", .code },                   .{ "markup.link.label", .link_text },       .{ "markup.link.text", .link_text },
+        .{ "markup.link.url", .link_uri },          .{ "markup.link.uri", .link_uri },          .{ "markup.link", .link_text },
+        .{ "markup.list", .list_marker },           .{ "markup.quote", .quote },                .{ "embedded", .code },
     };
     inline for (table) |entry| {
         if (std.mem.eql(u8, name, entry[0]) or (name.len > entry[0].len and std.mem.startsWith(u8, name, entry[0]) and name[entry[0].len] == '.')) {
@@ -607,3 +616,22 @@ test "json highlights keys as properties" {
     try expectSpan(sink.items(), 6, 10, .constant);
 }
 
+test "indexed spans preserve overlapping capture priority and clip multiline ranges" {
+    const a = std.testing.allocator;
+    var layer: Layer = .{ .allocator = a, .language = .zig };
+    defer layer.captures.deinit(a);
+    try layer.captures.appendSlice(a, &.{
+        .{ .start = 1, .end = 12, .depth = 0, .kind = .comment },
+        .{ .start = 4, .end = 8, .depth = 0, .kind = .string },
+        .{ .start = 8, .end = 16, .depth = 0, .kind = .number },
+        .{ .start = 19, .end = 21, .depth = 0, .kind = .keyword },
+    });
+    layer.collapseOverlaps();
+    var buffer: [8]token.Span = undefined;
+    var sink = Sink.init(&buffer);
+    layer.spansForRange(6, 20, &sink);
+    try std.testing.expectEqual(@as(usize, 3), sink.items().len);
+    try std.testing.expectEqualDeep(token.Span{ .start = 0, .end = 6, .kind = .comment }, sink.items()[0]);
+    try std.testing.expectEqualDeep(token.Span{ .start = 6, .end = 10, .kind = .number }, sink.items()[1]);
+    try std.testing.expectEqualDeep(token.Span{ .start = 13, .end = 14, .kind = .keyword }, sink.items()[2]);
+}

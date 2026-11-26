@@ -1,5 +1,118 @@
 # Zed reference ledger
 
+## Pane session restoration and scrolling
+
+| Reference | Adopted behavior |
+| --- | --- |
+| `crates/workspace/src/workspace.rs` and `crates/workspace/src/persistence.rs` | Checkpoints preserve the split tree, divider ratios, focused pane, tab order, and each pane's active tab and editor position. Several pane views refer to one saved document record. Earlier session files still load, and malformed layout metadata falls back to one pane while retaining recoverable tabs. |
+| `crates/editor/src/scroll.rs` and Zui v0.4.0 scene insertion | Precise wheel deltas retain fractions of a row and use pixel motion in the editor. Wheel events update the viewport immediately and leave drawing to the frame scheduler. The editor scrollbar uses the upstream theme thumb color. |
+
+Scroll rendering seeks directly to intersecting Tree-sitter captures, reuses
+recent HarfBuzz runs, and groups longer monochrome text runs into scene layers.
+The headless replay exercises editor frame preparation and a final PNG capture.
+It measures neither native input latency nor physical trackpad feel.
+
+## Split panes
+
+| Reference | Adopted behavior |
+| --- | --- |
+| `crates/workspace/src/pane_group.rs` and `crates/workspace/src/workspace.rs` | An ordered split tree places left/up before the source pane and right/down after it. The split actions clone the current ordinary text view over its shared buffer, focus the new pane, and support nested splits, directional focus, divider dragging, and zoom. Zoom keeps the split tree available for return. |
+| `crates/workspace/src/pane.rs` | Tabs, caret, selection, scroll, and navigation stacks belong to the pane. Closing a shared view leaves its document open elsewhere. Save or Discard All for one pane operates on that pane’s last views of dirty documents. An empty split collapses when its last tab is closed. |
+
+Zid currently supports up to 32 panes. Splitting image and large-file viewers
+and caret anchors that track edits made in another pane remain open.
+
+## Tab moves and drops
+
+| Reference | Adopted behavior |
+| --- | --- |
+| `crates/workspace/src/pane.rs` and `crates/workspace/src/workspace.rs` | Drag a tab to reorder it, insert it into another pane, or drop it on an editor edge to split. A drag shows the target and its tab preview, and Escape cancels. On Linux, Ctrl-drop copies a text view over the same buffer. The original undo and dirty state survive moves. |
+| `crates/workspace/src/workspace.rs` | Split and Move actions leave the original pane available, even when empty. The indexed and directional Move Item to Pane actions honor the focus and clone arguments and collapse an emptied source pane. |
+| `assets/settings/default.json` and theme assets | Edge drop bands use `drop_target_size` and the highlight color comes from `drop_target.background`. |
+
+Drag and drop is window-local. Cross-window drops and tab-strip autoscroll
+during a drag remain open.
+
+## Pinned tabs
+
+| Reference | Adopted behavior |
+| --- | --- |
+| `crates/workspace/src/pane.rs` and `assets/keymaps/default-linux.json` | Pin or unpin via the tab context menu or Ctrl+K Shift+Enter. Pinning moves the view into the pane's leading tab group. Unpinning moves it to the start of the unpinned group. Both preserve the active view. The pin icon unpins on click. Unpin All Tabs preserves tab order. |
+| `crates/workspace/src/pane.rs` close actions | Middle-click and bulk close protect pinned tabs by default. Close Active Tab switches to an unpinned tab in the same pane, then checks the other panes. The tab context menu can explicitly close a pinned tab, and keybindings can set `close_pinned`. Directional close uses the pane's tab order. |
+| `crates/workspace/src/pane.rs` drop handlers and `crates/workspace/src/persistence.rs` | A tab-strip drop targets the pinned or unpinned group. Pin state belongs to each pane view and is included in session checkpoints. A split clone starts unpinned. Older sessions load with unpinned tabs. |
+
+Zid uses a single tab row. A pinned group wider than the available tab strip
+can hide later tabs. The separate pinned row and its overflow behavior remain open.
+
+## Pane navigation and recently closed tabs
+
+| Reference | Adopted behavior |
+| --- | --- |
+| `crates/workspace/src/pane.rs` and `crates/workspace/src/workspace.rs` | Back and Forward keep separate histories of editor locations. Navigation buttons, menus, hardware buttons, and the bundled keymap share them. Visiting a new location clears Forward. Reopen Closed Item uses its own most-recent-first history. |
+| `crates/editor/src/items.rs`, `crates/editor/src/navigation.rs` and `crates/editor/src/selection.rs` | Revisiting a location restores its selection and scroll. Ordinary selection movement adds a history entry at ten logical rows. Go to Definition and Save Location also enter history. Reopening a file honors `restore_on_file_reopen`. |
+| `crates/settings_content/src/workspace.rs` and `crates/workspace/src/pane.rs` | `tabs.activate_on_close` selects the previous tab, right neighbour, or left neighbour. Closing an inactive tab preserves the active one. |
+
+History is scoped to each pane, with up to 1,024 entries per stack in memory.
+New splits start separate histories. Positions use byte offsets clamped to UTF-8
+boundaries. Tracking a history location through later edits, durable navigation
+history, fold restoration, and recovery of closed untitled buffers remain open.
+
+## Workspace session restoration
+
+| Reference | Adopted behavior |
+| --- | --- |
+| `crates/zed/src/main.rs` and `crates/settings_content/src/workspace.rs` | An ordinary launch honors `restore_on_startup`. `last_session` reopens the saved windows, `last_workspace` opens the last active saved workspace, and `empty_tab` (including the legacy `none` value) starts a new tab. Explicit paths and scripted startup views take priority. |
+| `crates/workspace/src/workspace.rs` | A checkpoint records roots, tab order, active tabs, editor selections and scroll positions, the focused workspace, and project panel visibility. Window bounds are restored when the platform reports a suitable display. Files saved during quit remain eligible for restoration. |
+| `crates/editor/src/items.rs` and `crates/settings_content/src/project.rs` | `session.restore_unsaved_buffers` includes named and untitled edits in changed-session checkpoints, sampled roughly once a second. With `last_session`, Quit can exit without a save prompt after an atomic checkpoint covers every dirty buffer. Otherwise the save and discard prompts handle any remaining edits. A recovered file retains its original disk identity, so an external change blocks a normal save. |
+
+Zid writes an owner-only, versioned record atomically in its data directory. A
+session lock prevents concurrent processes sharing that directory from replacing
+the record. Launches that bypass an existing unsaved session, or cannot reopen
+all its recoverable workspaces, preserve it and use save prompts for new edits.
+Startup skips unavailable clean tabs. A changed or missing file with recovered
+edits can be saved to another path using Save As. Recovery is limited to UTF-8
+text, 256 KiB per buffer and 512 KiB of unsaved text overall. The complete record
+is capped at 32 windows, 128 tabs per window and 8 MiB. Edits since the last
+checkpoint can be lost in a crash. Undo history, large-file positions, and the
+Launchpad remain open.
+
+## Workspace windows and Zui v0.2.0 (2026-11-25)
+
+| Reference | Adopted behavior |
+| --- | --- |
+| `crates/workspace/src/workspace.rs` and Zui's GPUI window placement | New Window creates an independent workspace. Additional workspace windows use Zui's active-window placement. Close Window asks about dirty buffers in that window. Quit checks dirty workspaces in sequence and exits after they have been resolved. Cancelling stops the quit sequence. Windows whose close was already confirmed stay closed. |
+| `crates/open_path_prompt/src/open_path_prompt.rs`, `crates/recent_projects/src/recent_projects.rs` | The in-window path picker and recent projects can open a target in this window or a new one. Recent projects refreshes the shared history when opening and honors `default_open_behavior` and the `create_new_window` action argument. |
+| `crates/settings_ui/src/settings_ui.rs` | Settings is shared across workspaces. Reopening it from another workspace preserves navigation and makes that workspace the target for editing the JSON file. |
+
+New Window starts with an empty workspace and uses the source window's directory
+for relative paths. Zed's Launchpad, project/profile Settings
+scopes and shared account UI state remain open.
+
+## Window and path prompt parity (2026-11-25)
+
+Reference checkout: `67c513c`.
+
+| Reference | Adopted behavior |
+| --- | --- |
+| `crates/gpui/src/window.rs`, `crates/settings_ui/src/settings_ui.rs` | Default workspace size 1536×1095, clipped to the display. Settings opens at 900×750 with a 626×240 minimum and centers on the workspace display. Reopening activates the existing Settings window and preserves its navigation. Search selects a matching page and filters its rows and sidebar sections. |
+| `crates/platform_title_bar/src/platform_title_bar.rs`, `crates/zed/src/zed.rs` | Both windows share caption controls and use the platform's effective client or server decoration mode. The `window_decorations` setting applies to newly opened windows. Settings owns its own input, and Ctrl+W closes it. |
+| `crates/open_path_prompt/src/open_path_prompt.rs` | The in-window Open and Save As flows offer filesystem candidates with keyboard completion, scroll, and mouse selection. They accept project-relative, absolute, and home-relative paths. A chooser error opens this picker, while a cancelled chooser returns to the editor. Save As uses the same overwrite and quit continuations in each path. |
+
+Settings still uses the generated catalogue and generic JSON controls for many fields.
+Project and profile scopes and the complete Zed dialog inventory remain open. The path picker scans up to 4,096 entries and lists up to 256
+prefix matches. It has a single selection.
+
+## Zui migration (2026-11-25)
+
+| Reference | Adopted behavior |
+| --- | --- |
+| `crates/gpui/src/elements/canvas.rs` | Host the retained Zid views inside a Zui canvas. Zui composes scene primitives and presents them while Zid keeps its existing layout and hit geometry. |
+| `crates/gpui/src/platform.rs` | Use framework services for clipboard, file chooser, URLs, and native window controls. Capture PNGs from the same scene through the headless CPU renderer. |
+| chatƺpt native window treatment | Retain desktop caption glyphs and the 10 px restored window radius. Zui supplies the native move, resize, and maximize calls. |
+
+SDL references below describe the earlier backend.
+
+
 The reference checkout is inspected, never linked or edited. These are the source
 areas informing the current design; they are not claims that Zid has ported all of
 the corresponding behavior.

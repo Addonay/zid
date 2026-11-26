@@ -19,7 +19,7 @@
 //! - Unimplemented actions: muted text with a "not yet in Zid" tag (Zid addition).
 //! - Context shows "—" for global bindings (brief). Zed shows "<global>" (`keymap_editor.rs` ~1936).
 const std = @import("std");
-const sdl = @import("sdl3");
+const ui = @import("../../platform/ui.zig");
 const Renderer = @import("../../gfx/renderer.zig").Renderer;
 const Theme = @import("../theme.zig").Theme;
 const Rect = @import("../layout.zig").Rect;
@@ -482,7 +482,7 @@ fn withAlpha(c: [4]u8, alpha: f32) [4]u8 {
     return .{ c[0], c[1], c[2], @intFromFloat(@round(@as(f32, @floatFromInt(c[3])) * alpha)) };
 }
 
-fn clipRect(x: f32, y: f32, w: f32, h: f32) sdl.rect.IRect {
+fn clipRect(x: f32, y: f32, w: f32, h: f32) ui.IRect {
     return .{
         .x = @intFromFloat(@floor(x)),
         .y = @intFromFloat(@floor(y)),

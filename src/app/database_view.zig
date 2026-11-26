@@ -1,7 +1,7 @@
 const std = @import("std");
 const App = @import("app.zig").App;
 const Rect = @import("layout.zig").Rect;
-const sdl = @import("sdl3");
+const ui = @import("../platform/ui.zig");
 fn area(a: *App) Rect {
     return .{ .x = 8, .y = 40, .w = @max(0, a.layout.width - 16), .h = @max(0, a.layout.height - 74) };
 }
@@ -85,10 +85,10 @@ pub fn click(a: *App, x: f32, y: f32) void {
         if (x >= left and x < left + 75) a.database.start(a.gpa, a.io, false) else if (x >= left + 82 and x < left + 187) a.database.start(a.gpa, a.io, true) else if (x >= left + 194 and x < left + 269) a.database.cancel(a.io);
     }
 }
-pub fn key(a: *App, k: sdl.keycode.Keycode, mods: sdl.keycode.KeyModifier) void {
+pub fn key(a: *App, k: ui.Key, mods: ui.Modifiers) void {
     const s = &a.database;
     const line = s.input();
-    const shift = mods.left_shift or mods.right_shift;
+    const shift = mods.shift;
     switch (k) {
         .escape => {
             s.cancel(a.io);
@@ -102,12 +102,12 @@ pub fn key(a: *App, k: sdl.keycode.Keycode, mods: sdl.keycode.KeyModifier) void 
         .right => line.right(shift),
         .home => line.home(shift),
         .end => line.end(shift),
-        .a => if (mods.left_control or mods.right_control) {
+        .a => if (mods.control) {
             line.selectAll();
         },
-        .v => if (mods.left_control or mods.right_control) {
-            const text = sdl.clipboard.getText() catch return;
-            defer sdl.free(text);
+        .v => if (mods.control) {
+            const text = a.readClipboard() catch return;
+            defer a.gpa.free(text);
             line.insert(text);
         },
         .up => s.scroll -|= 1,

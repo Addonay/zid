@@ -19,6 +19,11 @@ fn options(app: *App, kind: pickers.Kind) picker_view.Options {
         // command_palette.rs `initial_width(rems(38.0))` with Change/Add Keybinding + Run.
         .command_palette => .{ .placeholder = kind.placeholder(), .width = 608, .row_h = 33, .footer = .command_palette, .has_binding = paletteHasBinding(app) },
         .file_finder => .{ .placeholder = kind.placeholder(), .footer = .file_finder, .preview = app.picker_preview },
+        .recent_projects => .{
+            .placeholder = kind.placeholder(),
+            .footer = if (app.headless) .none else .recent_projects,
+            .open_in_new_window = app.modal.picker.open_in_new_window,
+        },
         else => .{ .placeholder = kind.placeholder() },
     };
 }
@@ -151,7 +156,8 @@ pub fn clickModal(app: *App, mx: f32, my: f32) !bool {
             var buf: [4]picker_view.FooterHit = undefined;
             for (picker_view.footerButtons(&app.renderer, geo, opts, &buf)) |hit| if (hit.rect.contains(mx, my)) {
                 switch (hit.button) {
-                    .run => try app.menuCommand(.@"menu::Confirm"),
+                    .run, .primary_open => try app.menuCommand(.@"menu::Confirm"),
+                    .secondary_open => try app.menuCommand(.@"menu::SecondaryConfirm"),
                     .change_keybinding => try openKeybindingFor(app),
                     .toggle_preview => app.picker_preview = !app.picker_preview,
                     .actions => app.notice("File finder actions menu is not implemented yet", .{}),

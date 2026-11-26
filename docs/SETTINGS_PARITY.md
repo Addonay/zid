@@ -39,7 +39,8 @@
 
 ## Explicit remaining gaps — not exact Zed parity
 
-- Zed settings is a separate native window. Zid still uses an in-app modal.
+- Zid opens one native Settings window and reuses it while open. Headless captures
+  use the in-window Settings view. Project and profile scopes remain open.
 - Dynamic settings subpages, per-language/project/profile scopes, organization overrides,
   enum-specific dropdowns for every field, rich descriptions, and complete schema validation
   are not ported. Fallback category/label metadata is heuristic, not guaranteed identical.

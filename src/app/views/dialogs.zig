@@ -1,6 +1,6 @@
 //! One responsibility per view/controller; application owns retained state.
 const std = @import("std");
-const sdl = @import("sdl3");
+const ui = @import("../../platform/ui.zig");
 const zid = @import("zid");
 const App = @import("../app.zig").App;
 const config = @import("../config.zig");
@@ -14,6 +14,7 @@ pub fn drawDialog(self: *App) !void {
         if (self.settings_window == null) try settings_dialog.drawSettings(self);
         return;
     }
+    if (self.dialog == .open or self.dialog == .save) return @import("path_picker.zig").draw(self);
     const t = self.settings.theme;
     try self.fill(.{ .w = self.layout.width, .h = self.layout.height }, .{ 0, 0, 0, 150 });
     const w = @min(700, self.layout.width - 40);

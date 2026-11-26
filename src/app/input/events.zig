@@ -1,6 +1,6 @@
 //! One responsibility per view/controller; application owns retained state.
 const std = @import("std");
-const sdl = @import("sdl3");
+const ui = @import("../../platform/ui.zig");
 const zid = @import("zid");
 const App = @import("../app.zig").App;
 const config = @import("../config.zig");
@@ -12,93 +12,67 @@ const keymap = @import("../keymap.zig");
 const commands = @import("commands.zig");
 const modals = @import("../views/modals.zig");
 const onboarding = @import("../views/onboarding.zig");
-/// Settings lives in its own window when `settings_window` is set.
-fn settingsWindowed(self: *App) bool {
-    return self.dialog == .settings and self.settings_window != null;
-}
-/// Routes events tagged with the settings window id to the settings view; the
-/// main window keeps behaving normally while the settings window is open.
-fn settingsEvent(self: *App, e: sdl.events.Event) !bool {
-    const sw = if (self.settings_window) |*sw| sw else return false;
-    const swid = sw.getId() catch return false;
-    const eid: ?sdl.video.WindowId = switch (e) {
-        .key_down => |v| v.window_id,
-        .text_input => |v| v.window_id,
-        .mouse_button_down => |v| v.window_id,
-        .mouse_button_up => |v| v.window_id,
-        .mouse_motion => |v| v.window_id,
-        .mouse_wheel => |v| v.window_id,
-        .window_focus_gained => |v| v.id,
-        .window_focus_lost => |v| v.id,
-        .window_close_requested => |v| v.id,
-        else => null,
-    };
-    if (eid == null or eid.? != swid) return false;
+fn settingsEvent(self: *App, e: ui.Event) !void {
     self.settings_dirty = true;
     switch (e) {
         .window_close_requested => self.closeSettings(),
-        .window_focus_gained => {
-            self.focused = true;
-            self.caret_visible = true;
-        },
-        .window_focus_lost => {
-            self.focused = false;
-            self.caret_visible = false;
-        },
-        .key_down => |kev| {
-            self.suppress_choice_text = false;
-            self.caret_visible = true;
-            self.last_blink = sdl.timer.getMillisecondsSinceInit();
-            if (kev.key) |key| try settings_dialog.handleKey(self, key);
-        },
-        .text_input => |input| {
-            settings_dialog.typeText(self, input.text);
-            self.caret_visible = true;
-            self.last_blink = sdl.timer.getMillisecondsSinceInit();
-        },
-        .mouse_button_down => |button| if (button.button == .left) {
-            self.mouse_x = button.x;
-            self.mouse_y = button.y;
+        .system_theme_changed => try applyAppearance(self),
+        .key_down => |kev| if (kev.key) |key| try settings_dialog.handleKey(self, key),
+        .text_input => |input| settings_dialog.typeText(self, input.text),
+        .mouse_button_down => |button| if (button.button.eql(.left)) {
+            self.settings_mouse_x = button.x;
+            self.settings_mouse_y = button.y;
             try settings_dialog.handleClick(self, button.x, button.y);
         },
         .mouse_motion => |motion| {
-            self.mouse_x = motion.x;
-            self.mouse_y = motion.y;
+            self.settings_mouse_x = motion.x;
+            self.settings_mouse_y = motion.y;
         },
-        .mouse_wheel => |wheel| settings_dialog.scroll(self, -wheel.scroll_y * 64),
+        .mouse_wheel => |wheel| {
+            self.settings_mouse_x = wheel.x;
+            self.settings_mouse_y = wheel.y;
+            settings_dialog.scroll(self, -wheel.scroll_y * 64);
+        },
         else => {},
     }
-    return true;
 }
-pub fn event(self: *App, e: sdl.events.Event) !void {
+fn applyAppearance(self: *App) !void {
+    config.system_appearance = if (self.window.appearance().is_dark()) .dark else .light;
+    try self.reloadConfig();
+    self.settings_dirty = true;
+}
+
+pub fn event(self: *App, e: ui.Event, settings: bool) !void {
     const doc = self.workspace.currentOrNull();
-    if (try settingsEvent(self, e)) return;
+    if (settings) return settingsEvent(self, e);
     switch (e) {
         .window_focus_gained => {
             self.focused = true;
             self.caret_visible = true;
         },
         .window_focus_lost => {
+            self.tab_drag = null;
             self.focused = false;
             self.dragging = false;
             self.caret_visible = false;
         },
-        .quit, .window_close_requested => try self.runCommand(.@"zed::Quit"),
-        // "theme.mode": "system" follows the desktop; reload to pick the other side.
-        .system_theme_changed => {
-            @import("../config.zig").system_appearance = App.systemAppearanceFromSdl();
-            try self.reloadConfig();
-        },
+        .window_close_requested => try self.runCommand(.@"workspace::CloseWindow"),
+        .system_theme_changed => try applyAppearance(self),
         .key_down => |key_event| {
             self.suppress_choice_text = false;
             const key = key_event.key orelse return;
+            if (key == .escape and self.tab_drag != null) {
+                self.tab_drag = null;
+                return;
+            }
+
             self.caret_visible = true;
-            self.last_blink = sdl.timer.getMillisecondsSinceInit();
-            if (self.dialog != .none and !settingsWindowed(self)) {
+            self.last_blink = ui.now(self.io);
+            if (self.dialog != .none and self.prompt == null) {
                 try self.dialogKey(key);
                 return;
             }
-            if (self.database.open) {
+            if (self.database.open and self.prompt == null) {
                 @import("../database_view.zig").key(self, key, key_event.mod);
                 return;
             }
@@ -111,8 +85,8 @@ pub fn event(self: *App, e: sdl.events.Event) !void {
         },
         .key_up => |key_event| {
             // Zed's tab switcher confirms when the modifier that opened it is released.
-            const key = key_event.key orelse return;
-            if ((key == .left_ctrl or key == .right_ctrl) and self.modal == .picker and self.modal.picker.kind == .tab_switcher) try self.runCommand(.@"menu::Confirm");
+            _ = key_event;
+            if (self.modal == .picker and self.modal.picker.kind == .tab_switcher) try self.runCommand(.@"menu::Confirm");
         },
         .text_input => |input| {
             if (self.suppress_choice_text) {
@@ -120,6 +94,9 @@ pub fn event(self: *App, e: sdl.events.Event) !void {
                 return;
             }
             const text = input.text;
+            if (self.dialog == .settings) return settings_dialog.typeText(self, text);
+            if (self.dialog == .open or self.dialog == .save) return @import("../views/path_picker.zig").insert(self, text);
+            if (self.prompt != null) return;
             if (self.database.open and self.dialog == .none) {
                 self.database.input().insert(text);
                 return;
@@ -127,39 +104,59 @@ pub fn event(self: *App, e: sdl.events.Event) !void {
             if (commands.lineInput(self)) |line| {
                 line.insert(text);
                 try self.lineInputChanged();
-            } else if (self.dialog == .settings) settings_dialog.typeText(self, text) else if (self.dialog == .open or self.dialog == .save) try self.path_input.appendSlice(self.gpa, text) else if ((self.dialog == .none or settingsWindowed(self)) and self.prompt == null and self.context_menu == null and !self.panel_focus and !onboarding.isActive(self)) {
+            } else if (self.dialog == .none and self.context_menu == null and !self.panel_focus and !onboarding.isActive(self)) {
                 _ = self.dismissHover();
                 const active = doc orelse return;
                 try active.insert(text);
                 try self.revealCursor();
             }
             self.caret_visible = true;
-            self.last_blink = sdl.timer.getMillisecondsSinceInit();
+            self.last_blink = ui.now(self.io);
         },
-        .mouse_button_down => |button| if (button.button == .right) {
+        .mouse_button_down => |button| if (button.button.eql(.right)) {
+            if (self.dialog != .none or self.prompt != null) return;
             self.mouse_x = button.x;
             self.mouse_y = button.y;
             _ = self.dismissHover();
+            try self.focusPaneAt(button.x, button.y);
             try @import("../menus.zig").rightClick(self, button.x, button.y);
-        } else if (button.button == .left) {
+        } else if (button.button.eql(.left)) {
             self.pointer_down = true;
             self.mouse_x = button.x;
             self.mouse_y = button.y;
             _ = self.dismissHover();
             try self.click(button.x, button.y, button.clicks);
+        } else if (button.button.eql(.middle)) {
+            if (self.dialog != .none or self.prompt != null or self.context_menu != null or self.modal != .none or self.database.open) return;
+            for (self.tab_hits.items) |hit| {
+                if (!hit.rect.contains(button.x, button.y)) continue;
+                const document = self.workspace.documents.items[hit.index].instance_id;
+                if (self.pane_views.isPinned(hit.pane, document)) return;
+                try self.focusPaneAt(button.x, button.y);
+                return @import("../workspace_actions.zig").closeItem(self, hit.index);
+            }
+        } else if (button.button == .navigate) {
+            const action: commands.Command = if (button.button.navigate == .back) .@"pane::GoBack" else .@"pane::GoForward";
+            if (commands.available(self, action)) try self.runCommand(action);
         },
-        .mouse_button_up => {
+        .mouse_button_up => |button| {
+            if (!button.button.eql(.left)) return;
+            self.pointer_down = false;
+            self.dragging = false;
+            self.dragging_split = null;
+            if (self.tab_drag != null) return self.dropDraggedTab(button.x, button.y, ctrlHeld());
             if (self.panel_resizing) {
                 self.panel_resizing = false;
                 try self.saveAndApplySettings();
             }
-            self.pointer_down = false;
-            self.dragging = false;
-            sdl.mouse.capture(false) catch {};
         },
         .mouse_motion => |motion| {
             self.mouse_x = motion.x;
             self.mouse_y = motion.y;
+            if (self.tab_drag) |*drag| {
+                drag.move(motion.x, motion.y);
+                return;
+            }
             @import("../views/context_menu.zig").hover(self, motion.x, motion.y);
             modals.hoverModal(self, motion.x, motion.y);
             // Hovering another name while an application menu is open switches menus.
@@ -167,6 +164,7 @@ pub fn event(self: *App, e: sdl.events.Event) !void {
             if (title_bar.appMenuOpen(self)) |open| if (title_bar.menuNameAt(self, motion.x, motion.y)) |index| {
                 if (index != open) title_bar.openAppMenu(self, index);
             };
+            if (self.dragging_split) |id| return self.resizeSplit(id, motion.x, motion.y);
             if (self.panel_resizing) {
                 const width = if (self.settings.panel_right) self.layout.width - motion.x else motion.x;
                 self.settings.panel_width = @intFromFloat(std.math.clamp(width, 140, @min(600, self.layout.width * 0.8)));
@@ -178,10 +176,16 @@ pub fn event(self: *App, e: sdl.events.Event) !void {
             }
         },
         .mouse_wheel => |wheel| {
+            if (self.prompt != null) return;
+            if (self.dialog == .settings) return settings_dialog.scroll(self, -wheel.scroll_y * 64);
+            if (self.dialog == .open or self.dialog == .save) return @import("../views/path_picker.zig").scroll(self, -wheel.scroll_y * 3);
+            if (self.dialog != .none) return;
             const mx = wheel.x;
             const my = wheel.y;
             const panel = try self.layout.rect(self.layout.panel);
             const delta: i64 = @intFromFloat(-wheel.scroll_y * 3);
+            const rows = -wheel.scroll_y * if (wheel.precise) 72 / @as(f32, @floatFromInt(self.settings.line_height)) else @as(f32, 3);
+            const horizontal = -wheel.scroll_x * if (wheel.precise) @as(f32, 72) else 30;
             if (self.hover_rect.contains(mx, my)) {
                 self.hover_scroll = @intCast(std.math.clamp(@as(i64, @intCast(self.hover_scroll)) + delta, 0, 4096));
                 return;
@@ -190,13 +194,13 @@ pub fn event(self: *App, e: sdl.events.Event) !void {
                 if (self.database.table) |*table| {
                     if (ctrlHeld() or shiftHeld()) {
                         const columns = if (table.rows().len > 0) table.rows()[0].object.count() else 0;
-                        self.database.column_scroll = @intCast(std.math.clamp(@as(i64, @intCast(self.database.column_scroll)) + delta, 0, @as(i64, @intCast(columns -| 1))));
+                        self.database.column_scroll = @intCast(std.math.clamp(@as(i64, @intCast(self.database.column_scroll)) + (if (delta != 0) delta else @as(i64, @intFromFloat(-wheel.scroll_x * 3))), 0, @as(i64, @intCast(columns -| 1))));
                     } else self.database.scroll = @intCast(std.math.clamp(@as(i64, @intCast(self.database.scroll)) + delta, 0, @as(i64, @intCast(table.rows().len -| 1))));
                 }
-            } else if (self.dialog == .settings and self.settings_window == null) {
-                settings_dialog.scroll(self, -wheel.scroll_y * 64);
-            } else if (self.dialog != .none and self.dialog != .settings) {} else if (modals.scrollModal(self, -wheel.scroll_y)) {} else if (panel.contains(mx, my)) {
+            } else if (modals.scrollModal(self, -wheel.scroll_y)) {} else if (panel.contains(mx, my)) {
                 self.panel_scroll = @intCast(std.math.clamp(@as(i64, @intCast(self.panel_scroll)) + delta, 0, @as(i64, @intCast(self.maxPanelScroll()))));
+            } else if (try self.scrollPassivePane(mx, my, rows, horizontal)) {
+                return;
             } else if (self.keymap_editor_open) {
                 modals.scrollKeymap(self, -wheel.scroll_y);
             } else if (onboarding.isActive(self)) {
@@ -209,19 +213,17 @@ pub fn event(self: *App, e: sdl.events.Event) !void {
                     try large.moveLines(delta);
                     return;
                 }
-                active.scroll_line = @intCast(std.math.clamp(@as(i64, @intCast(active.scroll_line)) + delta, 0, @as(i64, @intCast(active.lineCount() -| 1))));
-                active.scroll_x = @max(0, active.scroll_x - wheel.scroll_x * 30);
+                active.scrollBy(rows, horizontal);
             }
         },
         .drop_file => |drop| {
             try self.workspace.open(drop.file_name);
             self.panel_focus = false;
         },
-        else => {},
     }
 }
-/// Zed key name for an SDL keycode, or null for keys Zed's keymap doesn't name.
-pub fn keyName(key: sdl.keycode.Keycode, buf: *[8]u8) ?[]const u8 {
+/// Zed key name for a Zid keycode, or null for keys Zed's keymap doesn't name.
+pub fn keyName(key: ui.Key, buf: *[8]u8) ?[]const u8 {
     const raw: u32 = @intCast(@backingInt(key));
     switch (raw) {
         0x0d => return "enter",
@@ -260,6 +262,8 @@ pub fn keyName(key: sdl.keycode.Keycode, buf: *[8]u8) ?[]const u8 {
         .func10 => "f10",
         .func11 => "f11",
         .func12 => "f12",
+        .back => "back",
+        .forward => "forward",
         else => null,
     };
 }
@@ -272,12 +276,12 @@ fn shifted(c: u8) ?u8 {
     return to[i];
 }
 
-fn keystrokeFor(name: []const u8, mods: sdl.keycode.KeyModifier) keymap.Keystroke {
+fn keystrokeFor(name: []const u8, mods: ui.Modifiers) keymap.Keystroke {
     var ks: keymap.Keystroke = .{
-        .ctrl = mods.left_control or mods.right_control,
-        .alt = mods.left_alt or mods.right_alt,
-        .shift = mods.left_shift or mods.right_shift,
-        .super = mods.left_gui or mods.right_gui,
+        .ctrl = mods.control,
+        .alt = mods.alt,
+        .shift = mods.shift,
+        .super = mods.platform,
     };
     @memcpy(ks.key_buf[0..name.len], name);
     ks.key_len = @intCast(name.len);
@@ -285,7 +289,7 @@ fn keystrokeFor(name: []const u8, mods: sdl.keycode.KeyModifier) keymap.Keystrok
 }
 
 /// Resolves a key press through the keymap (chords, contexts, availability) and runs it.
-fn dispatchKey(self: *App, key: sdl.keycode.Keycode, mods: sdl.keycode.KeyModifier) !void {
+fn dispatchKey(self: *App, key: ui.Key, mods: ui.Modifiers) !void {
     var name_buf: [8]u8 = undefined;
     const name = keyName(key, &name_buf) orelse return;
     const primary = keystrokeFor(name, mods);
@@ -300,7 +304,7 @@ fn dispatchKey(self: *App, key: sdl.keycode.Keycode, mods: sdl.keycode.KeyModifi
     const ran = try resolve(self, primary, alternate);
     const printable = name.len == 1 or std.mem.eql(u8, name, "space");
     // A handled printable key must not also insert its character.
-    if (ran and printable and !primary.ctrl and !primary.alt) self.suppress_choice_text = true;
+    if (ran and printable and !primary.ctrl and !primary.super) self.suppress_choice_text = true;
 }
 
 /// Replays comma-separated Zed keystrokes ("ctrl-p,text:main,down") through the real
@@ -309,7 +313,7 @@ pub fn simulate(self: *App, spec: []const u8) !void {
     var it = std.mem.splitScalar(u8, spec, ',');
     while (it.next()) |token| {
         if (std.mem.eql(u8, token, "database")) {
-            try self.click(self.layout.width - @import("../views/title_bar.zig").controlsInset(self) - 20, 17, 1);
+            try self.runCommand(.@"zid::ToggleDatabase");
             continue;
         }
         if (self.database.open and std.mem.eql(u8, token, "tab")) {
@@ -320,12 +324,24 @@ pub fn simulate(self: *App, spec: []const u8) !void {
             @import("../database_view.zig").key(self, .return_key, .{});
             continue;
         }
+        if (std.mem.startsWith(u8, token, "scroll-frames:")) {
+            var fields = std.mem.splitScalar(u8, token["scroll-frames:".len..], ':');
+            const count = try std.fmt.parseInt(u32, fields.next() orelse return error.InvalidScrollReplay, 10);
+            const delta = try std.fmt.parseFloat(f32, fields.next() orelse return error.InvalidScrollReplay);
+            if (!std.math.isFinite(delta) or @abs(delta) > 65536) return error.InvalidScrollReplay;
+            const area = try self.editorRect();
+            for (0..count) |_| {
+                try self.event(.{ .mouse_wheel = .{ .x = area.x + area.w / 2, .y = area.y + area.h / 2, .scroll_x = 0, .scroll_y = delta } }, false);
+                self.window.draw(self.window.app);
+            }
+            continue;
+        }
         // Explicit frame progression for asynchronous offscreen QA scripts.
         if (std.mem.startsWith(u8, token, "frames:")) {
             const count = try std.fmt.parseInt(u32, token["frames:".len..], 10);
             for (0..count) |_| {
                 self.pollAsync();
-                try self.draw();
+                self.window.draw(self.window.app);
             }
             continue;
         }
@@ -334,13 +350,13 @@ pub fn simulate(self: *App, spec: []const u8) !void {
             var parts = std.mem.splitScalar(u8, token["click:".len..], ':');
             const x = try std.fmt.parseFloat(f32, parts.next() orelse return error.InvalidSimulatedClick);
             const y = try std.fmt.parseFloat(f32, parts.next() orelse return error.InvalidSimulatedClick);
-            try self.draw();
+            self.window.draw(self.window.app);
             try self.click(x, y, 1);
             continue;
         }
         // `wait:MS` lets real time pass (tooltip delays, animations).
         if (std.mem.startsWith(u8, token, "wait:")) {
-            sdl.timer.delayMilliseconds(try std.fmt.parseInt(u32, token["wait:".len..], 10));
+            try self.io.sleep(.fromMilliseconds(try std.fmt.parseInt(u32, token["wait:".len..], 10)), .awake);
             continue;
         }
         // `rclick:X:Y` right-clicks; `move:X:Y` moves the pointer (hover).
@@ -349,7 +365,7 @@ pub fn simulate(self: *App, spec: []const u8) !void {
             var parts = std.mem.splitScalar(u8, token[(if (right) "rclick:".len else "move:".len)..], ':');
             const x = try std.fmt.parseFloat(f32, parts.next() orelse return error.InvalidSimulatedClick);
             const y = try std.fmt.parseFloat(f32, parts.next() orelse return error.InvalidSimulatedClick);
-            try self.draw();
+            self.window.draw(self.window.app);
             self.mouse_x = x;
             self.mouse_y = y;
             if (right) try @import("../menus.zig").rightClick(self, x, y) else {
@@ -364,7 +380,7 @@ pub fn simulate(self: *App, spec: []const u8) !void {
         }
         if (std.mem.startsWith(u8, token, "text:")) {
             const text = token["text:".len..];
-            if (self.dialog == .settings) settings_dialog.typeText(self, text) else if (self.database.open) self.database.input().insert(text) else if (commands.lineInput(self)) |line| {
+            if (self.dialog == .settings) settings_dialog.typeText(self, text) else if (self.dialog == .open or self.dialog == .save) try @import("../views/path_picker.zig").insert(self, text) else if (self.database.open) self.database.input().insert(text) else if (commands.lineInput(self)) |line| {
                 line.insert(text);
                 try self.lineInputChanged();
             } else if (!self.panel_focus and !onboarding.isActive(self)) {
@@ -372,8 +388,8 @@ pub fn simulate(self: *App, spec: []const u8) !void {
             }
             continue;
         }
-        if (self.dialog != .none and !settingsWindowed(self)) {
-            const key: sdl.keycode.Keycode = if (std.mem.eql(u8, token, "enter")) .return_key else std.meta.stringToEnum(sdl.keycode.Keycode, token) orelse return error.UnsupportedSimulatedDialogKey;
+        if (self.dialog != .none) {
+            const key: ui.Key = ui.Key.fromName(token) orelse return error.UnsupportedSimulatedDialogKey;
             try self.dialogKey(key);
             continue;
         }
@@ -431,10 +447,10 @@ fn runMatches(self: *App, typed: []const keymap.Keystroke, path: []const keymap.
 }
 
 pub fn ctrlHeld() bool {
-    const m = sdl.keyboard.getModState();
-    return m.left_control or m.right_control;
+    const m = ui.modifiers;
+    return m.control;
 }
 pub fn shiftHeld() bool {
-    const m = sdl.keyboard.getModState();
-    return m.left_shift or m.right_shift;
+    const m = ui.modifiers;
+    return m.shift;
 }

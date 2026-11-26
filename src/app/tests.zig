@@ -1,5 +1,7 @@
 test {
     _ = @import("layout.zig");
+    _ = @import("pane_tree.zig");
+    _ = @import("pane_views.zig");
     _ = @import("config.zig");
     _ = @import("zed_auth.zig");
     _ = @import("settings_document.zig");
@@ -11,6 +13,7 @@ test {
     _ = @import("fuzzy.zig");
     _ = @import("line_input.zig");
     _ = @import("recent_projects.zig");
+    _ = @import("session_state.zig");
     _ = @import("lsp.zig");
     _ = @import("theme_assets");
 }

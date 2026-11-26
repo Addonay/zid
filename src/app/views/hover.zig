@@ -10,7 +10,7 @@ pub fn draw(app: *App, text: []const u8) !void {
     const line = app.lineBytes(doc, row);
     const offset = @min(line.len, doc.cursor - doc.lineStart(row));
     const caret_x = editor.x + 64 - doc.scroll_x + app.textWidth(line[0..offset]);
-    const caret_y = editor.y + 8 + @as(f32, @floatFromInt(row - doc.scroll_line)) * @as(f32, @floatFromInt(app.settings.line_height));
+    const caret_y = editor.y + 8 + (@as(f32, @floatFromInt(row - doc.scroll_line)) - doc.scroll_fraction) * @as(f32, @floatFromInt(app.settings.line_height));
     var width = @min(520, @max(0, editor.w - 16));
     if (width < 80) return;
     var lines: [8193][]const u8 = undefined;

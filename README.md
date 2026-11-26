@@ -4,10 +4,9 @@ A native Zig editor with a Zed-style shell. The first UI milestone has a project
 panel, document tabs, editing, clipboard, undo/redo, syntax highlighting, a status
 bar, and native caption controls. AI remains deferred.
 
-Requires Zig **0.17.0**, `pkg-config`, FreeType and HarfBuzz development packages.
-SDL3 and Zafi are URL/hash-pinned Zig packages. SDL3 is built from its pinned source
-with the Vulkan transparency patch used by the reference chatƺpt application;
-normal builds do not use the system SDL library. Zafi is never vendored.
+Requires Zig **0.17.1**, `pkg-config`, FreeType and HarfBuzz development packages.
+Zui and Zafi are URL/hash-pinned Zig packages. On Linux, Zui opens Wayland or
+X11 windows and uses Vulkan when available, with a CPU renderer fallback.
 
 ```sh
 zig build run
@@ -21,8 +20,9 @@ zig build check
 zig build smoke
 ```
 
-`smoke` uses an in-memory SDL software surface, shapes and rasterizes the bundled
-font, and exercises Zafi. It never opens a window or requires a display server.
+`smoke` checks Zafi layout and renders the bundled font through Zui’s headless
+CPU backend. It needs no display server. `--screenshot` uses the same backend to
+write a PNG of the editor or settings.
 `check` compiles the full application. GUI testing is separate from these checks.
 Use Debug normally; use `-Doptimize=ReleaseFast` only for occasional measurements.
 

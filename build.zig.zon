@@ -2,19 +2,11 @@
     .name = .zid,
     .version = "0.1.0",
     .fingerprint = 0x58c7413bd8806e1a, // Preserve this project identity.
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        .sdl3 = .{
-            .url = "git+https://codeberg.org/7Games/zig-sdl3.git#f0500f824ff2768a3cc0ece2918df56576dde11c",
-            .hash = "sdl3-0.2.4-NmT1QwAfKgDaBkEDE1e-vILMFvhcxX5dIgrvbK5LfN8U",
-        },
         .zafi = .{
-            .url = "git+https://github.com/addonay/zafi.git#04086f7a21f120a5ea52f921fb2034d75e10264f",
-            .hash = "zafi-0.4.1-gvFdNm2TFABhWk0z8IvfPUm8cq1RoQ_mztSiQ5IoZyyr",
-        },
-        .patch = .{
-            .url = "git+https://github.com/marler8997/zig-patch#c3ad78b305ba03bcd645c0bac004d1719407c6b8",
-            .hash = "patch-0.0.0-WCKjsxixAADfwXQv4Vugyxo6PFbDFuuyM7ly3OiqZRYR",
+            .url = "git+https://github.com/Addonay/zafi#4ea7e55534f89cb546465098f69496a6dd752729",
+            .hash = "zafi-0.4.2-gvFdNiW2FAAeXtvAqheJ5BoaLTt1r1GsAKtqJz9tTFYI",
         },
         .translate_c = .{
             .url = "git+https://codeberg.org/ziglang/translate-c?ref=zig-0.17.x#cfac21f3199b2b02ce3fd7db652aa456421fe4ab",
@@ -51,6 +43,10 @@
             .url = "https://github.com/tree-sitter-grammars/tree-sitter-markdown/archive/refs/tags/v0.5.4.tar.gz",
             .hash = "N-V-__8AAP9XVAA9ZHhciGfX4W-WE-ibduMh_2y4D64pz8vq",
         },
+        .zui = .{
+            .url = "git+https://github.com/Addonay/zui.git#6350f0c2f4139903885f2b18dd3e89c32cda629e",
+            .hash = "zui-0.4.0-_W0Uz3-n_wCMiVf2ercgirwWuOsgQYAfS1zP_-oCMQpE",
+        },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "assets", "README.md", "docs", "patch", "tools" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "assets", "README.md", "docs", "tools" },
 }

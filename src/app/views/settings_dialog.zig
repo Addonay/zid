@@ -5,7 +5,7 @@
 //! Items are a static table; `layout` produces content rows once and both drawing and hit-testing
 //! consume the same geometry, so the two can't drift apart.
 const std = @import("std");
-const sdl = @import("sdl3");
+const ui = @import("../../platform/ui.zig");
 const App = @import("../app.zig").App;
 const config = @import("../config.zig");
 const Rect = @import("../layout.zig").Rect;
@@ -69,7 +69,8 @@ const page_header_h: f32 = 52;
 const banner_h: f32 = 60;
 const header_button_h: f32 = 26;
 /// Client-side titlebar drawn by the frameless settings window (Zed's strip).
-const titlebar_h: f32 = 34;
+const title_bar = @import("title_bar.zig");
+const titlebar_h = title_bar.height;
 const title_h: f32 = 44;
 const header_h: f32 = 40;
 const item_h: f32 = 60;
@@ -97,7 +98,10 @@ const Layout = struct {
 };
 
 pub fn open(self: *App) void {
-    self.dialog = .settings;
+    if (@import("../workspace_windows.zig").Session.settingsOwner(self)) |owner| {
+        owner.openSettingsWindow();
+        return;
+    }
     self.settings_row = 0;
     self.settings_scroll = 0;
     self.settings_dropdown = false;
@@ -121,8 +125,8 @@ fn query(self: *App) []const u8 {
     return self.settings_query[0..self.settings_query_len];
 }
 
-fn matches(item: Item, q: []const u8) bool {
-    if (q.len == 0) return true;
+fn matchScore(item: Item, q: []const u8) ?i32 {
+    if (q.len == 0) return 0;
     const path: ?[]const u8 = if (item.jsonpath.len > 0) item.jsonpath else switch (item.id) {
         .catalogue => item.jsonpath,
         .theme => "theme",
@@ -130,26 +134,31 @@ fn matches(item: Item, q: []const u8) bool {
         .open_keymap, .open_keymap_file, .open_file, .reload => null,
         else => @tagName(item.id),
     };
-    return @import("../settings_search.zig").score(.{
+    const hit = @import("../settings_search.zig").score(.{
         .title = item.title,
         .description = item.desc,
         .section = item.section,
         .page = page_titles[@backingInt(item.page)],
         .jsonpath = path,
-    }, q) != null;
+    }, q) orelse return null;
+    return hit.score;
+}
+
+fn matches(item: Item, q: []const u8) bool {
+    return matchScore(item, q) != null;
 }
 
 fn currentPage(self: *App) Page {
     return @fromBackingInt(@intCast(@min(self.settings_category, page_titles.len - 1)));
 }
 
-/// Content rows: the active page, or every matching item grouped by page while searching.
+/// Content rows for the selected page, filtered by the search query.
 fn layout(self: *App) Layout {
     var out: Layout = .{};
     const q = query(self);
     for (0..page_titles.len) |p| {
         const page: Page = @fromBackingInt(@intCast(p));
-        if (q.len == 0 and page != currentPage(self)) continue;
+        if (page != currentPage(self)) continue;
         var titled = false;
         var section: []const u8 = "";
         for (items, 0..) |item, i| {
@@ -261,20 +270,28 @@ fn navEntries(self: *App, r: Rect, buf: *[max_nav]NavEntry) []NavEntry {
     var y = r.y + sidebar_pad + search_h + 12 - self.settings_nav_scroll;
     const x = r.x + sidebar_pad;
     const w = sidebar_w - 2 * sidebar_pad;
+    const q = query(self);
     for (0..page_titles.len) |p| {
+        if (n == buf.len) break;
         const page: Page = @fromBackingInt(@intCast(p));
+        if (q.len != 0) {
+            for (items) |item| {
+                if (item.page == page and matches(item, q)) break;
+            } else continue;
+        }
         buf[n] = .{ .page = page, .section = null, .rect = .{ .x = x, .y = y, .w = w, .h = nav_row_h } };
         n += 1;
         y += nav_row_h;
-        if (!expanded(self, page) and query(self).len == 0) continue;
+        if (q.len == 0 and !expanded(self, page)) continue;
         var last: []const u8 = "";
-        for (items) |item| if (item.page == page and !std.mem.eql(u8, last, item.section)) {
-            last = item.section;
+        for (items) |item| {
             if (n == buf.len) break;
+            if (item.page != page or std.mem.eql(u8, last, item.section) or !matches(item, q)) continue;
+            last = item.section;
             buf[n] = .{ .page = page, .section = item.section, .rect = .{ .x = x, .y = y, .w = w, .h = nav_row_h } };
             n += 1;
             y += nav_row_h;
-        };
+        }
     }
     return buf[0..n];
 }
@@ -380,12 +397,12 @@ fn stepOption(self: *App, id: Id, dir: i32) !void {
 
 fn press(self: *App, id: Id) !void {
     switch (id) {
-        .open_file => try self.openConfigFile("settings.json"),
+        .open_file => try @import("../workspace_windows.zig").Session.openSettingsFile(self, "settings.json"),
         .open_keymap => {
             self.dialog = .none;
             try self.openKeymapEditor();
         },
-        .open_keymap_file => try self.openConfigFile("keymap.json"),
+        .open_keymap_file => try @import("../workspace_windows.zig").Session.openSettingsFile(self, "keymap.json"),
         .reload => {
             try self.reloadConfig();
             self.notice("Configuration reloaded", .{});
@@ -413,17 +430,11 @@ fn hovered(self: *App, r: Rect) bool {
     return r.contains(self.mouse_x, self.mouse_y);
 }
 
-/// Frameless-window titlebar: centered "Settings" title, X on the right.
-/// The strip itself drags the window via the hit-test, so only the X acts here.
-fn drawTitlebar(self: *App, r: Rect) !void {
+fn drawTitlebar(self: *App, r: Rect, win: *ui.zui.Window) !void {
     const t = self.settings.theme;
-    try self.renderer.rect(r.x, r.y, r.w, r.h - 1, t.panel);
-    try self.renderer.rect(r.x, r.y + r.h - 1, r.w, 1, t.border_variant);
-    const title = "Settings";
-    try self.renderer.textUi(title, r.x + (r.w - self.renderer.widthUi(title)) / 2, r.y + 10, t.muted);
-    const close: Rect = .{ .x = r.x + r.w - r.h, .y = r.y, .w = r.h, .h = r.h };
-    if (hovered(self, close)) try self.renderer.roundRect(close.x + 4, close.y + 4, close.w - 8, close.h - 8, radius, t.ghost_element_hover);
-    try self.renderer.icon(icons.svg("ui:close"), close.x + (close.w - 16) / 2, close.y + (close.h - 16) / 2, 16, if (hovered(self, close)) t.text else t.muted);
+    try self.renderer.rect(r.x, r.y, r.w, r.h - 1, t.title_bar);
+    try self.renderer.rect(r.x, r.y + r.h - 1, r.w, 1, t.border);
+    try title_bar.drawControls(self, win, r.w);
 }
 pub fn drawSettings(self: *App) !void {
     const t = self.settings.theme;
@@ -435,7 +446,7 @@ pub fn drawSettings(self: *App) !void {
     const windowed = self.settings_window != null;
     if (windowed) {
         try self.renderer.rect(r.x, r.y - titlebar_h, r.w, r.h + titlebar_h, t.editor);
-        try drawTitlebar(self, .{ .x = r.x, .y = r.y - titlebar_h, .w = r.w, .h = titlebar_h });
+        try drawTitlebar(self, .{ .x = r.x, .y = r.y - titlebar_h, .w = r.w, .h = titlebar_h }, self.settings_window.?);
     } else {
         try self.fill(.{ .w = self.layout.width, .h = self.layout.height }, .{ 0, 0, 0, 140 });
         // Soft drop shadow, then the card itself.
@@ -497,7 +508,7 @@ pub fn drawSettings(self: *App) !void {
         try self.renderer.icon(icons.svg("ui:close"), close.x + 4, close.y + 4, 16, if (hovered(self, close)) t.text else t.muted);
     }
 
-    if (windowed) try self.renderer.roundBox(r.x + 0.5, r.y - titlebar_h + 0.5, r.w - 1, r.h + titlebar_h - 1, 10, .{ 0, 0, 0, 0 }, t.border);
+    if (self.settings_window) |win| if (!win.is_maximized() and !win.is_fullscreen() and win.window_decorations() == .client) try self.renderer.roundBox(r.x + 0.5, r.y - titlebar_h + 0.5, r.w - 1, r.h + titlebar_h - 1, 10, .{ 0, 0, 0, 0 }, t.border);
     // Expanded dropdown floats over everything, unclipped.
     if (self.settings_dropdown) if (focused) |index| if (items[index].kind == .dropdown) {
         if (findRow(&lay, index)) |row| try drawPopup(self, items[index].id, controlRect(self, items[index], rowRect(self, c, row)), r);
@@ -563,7 +574,7 @@ fn drawSearch(self: *App, r: Rect) !void {
         try self.renderer.icon(icons.svg("ui:close"), cr.x + 2, cr.y + 2, 14, t.muted);
     }
     const caret_x = if (q.len == 0) tx - 2 else tx + self.renderer.widthUi(q) + 1;
-    if (self.settings_focus == .search and self.caret_visible) try self.renderer.rect(caret_x, s.y + 6, 1, s.h - 12, t.accent);
+    if (self.settings_focus == .search and (if (self.settings_window) |win| win.is_window_active() else self.caret_visible)) try self.renderer.rect(caret_x, s.y + 6, 1, s.h - 12, t.accent);
 }
 
 fn drawNav(self: *App, r: Rect, lay: *const Layout) !void {
@@ -575,17 +586,16 @@ fn drawNav(self: *App, r: Rect, lay: *const Layout) !void {
     const active = activeSection(self, lay);
     for (navEntries(self, r, &buf), 0..) |entry, ei| {
         const is_page = entry.section == null;
-        const selected = !searching and entry.page == currentPage(self) and
+        const selected = entry.page == currentPage(self) and
             (is_page or (active != null and entry.section != null and std.mem.eql(u8, entry.section.?, active.?)));
         const nav_focused = self.settings_focus == .nav and ei == self.settings_nav_index;
-        const dimmed = searching and !pageHasMatches(lay, entry.page);
         if (selected or nav_focused) {
             try self.renderer.roundRect(entry.rect.x, entry.rect.y, entry.rect.w, entry.rect.h, radius, t.ghost_element_selected);
         } else if (hovered(self, entry.rect)) {
             try self.renderer.roundRect(entry.rect.x, entry.rect.y, entry.rect.w, entry.rect.h, radius, t.ghost_element_hover);
         }
         if (nav_focused) try self.renderer.roundBox(entry.rect.x, entry.rect.y, entry.rect.w, entry.rect.h, radius, .{ 0, 0, 0, 0 }, t.border_focused);
-        const color = if (dimmed) t.placeholder else if (is_page) t.text else t.muted;
+        const color = if (is_page) t.text else t.muted;
         if (is_page) {
             const is_open = expanded(self, entry.page) or searching;
             const chevron = if (is_open) "ui:chevron_down" else "ui:chevron_right";
@@ -607,14 +617,6 @@ fn activeSection(self: *App, lay: *const Layout) ?[]const u8 {
         if (row.kind == .header) section = row.kind.header;
     }
     return section;
-}
-
-fn pageHasMatches(lay: *const Layout, page: Page) bool {
-    for (lay.slice()) |row| switch (row.kind) {
-        .title => |p| if (p == page) return true,
-        else => {},
-    };
-    return false;
 }
 
 fn keyHint(self: *App, x: f32, y: f32, key: []const u8, label: []const u8) !void {
@@ -792,10 +794,9 @@ fn clampScroll(self: *App, r: Rect, lay: *const Layout) void {
     self.settings_scroll = std.math.clamp(self.settings_scroll, 0, maxScroll(self, r, lay));
 }
 
-
 pub fn scroll(self: *App, dy: f32) void {
     self.settings_dropdown = false;
-    if (self.mouse_x < dialogRect(self).x + sidebar_w) {
+    if ((if (self.settings_window != null) self.settings_mouse_x else self.mouse_x) < dialogRect(self).x + sidebar_w) {
         var nav_buffer: [max_nav]NavEntry = undefined;
         const count = navEntries(self, dialogRect(self), &nav_buffer).len;
         const available = dialogRect(self).h - sidebar_pad - search_h - 12 - nav_footer_h;
@@ -835,9 +836,12 @@ pub fn handleClick(self: *App, mx: f32, my: f32) !void {
         };
     }
     if (self.settings_window != null and my < r.y) {
-        // Titlebar strip: the window manager drags it; the X is clickable here.
-        const close: Rect = .{ .x = r.x + r.w - titlebar_h, .y = r.y - titlebar_h, .w = titlebar_h, .h = titlebar_h };
-        if (close.contains(mx, my)) self.closeSettings();
+        const win = self.settings_window.?;
+        if (title_bar.controlAt(self, win, r.w, mx, my)) |index| switch (index) {
+            0 => win.minimize_window(),
+            1 => win.zoom_window(),
+            else => self.closeSettings(),
+        };
         return;
     }
     if (!r.contains(mx, my)) {
@@ -869,12 +873,12 @@ pub fn handleClick(self: *App, mx: f32, my: f32) !void {
         return;
     }
     // File-scope header and warning banner buttons.
-    if (editFileRect(self, c).contains(mx, my)) return self.openConfigFile("settings.json");
+    if (editFileRect(self, c).contains(mx, my)) return @import("../workspace_windows.zig").Session.openSettingsFile(self, "settings.json");
     if (self.settings_document_error and bannerRect(c).contains(mx, my)) {
         const b = bannerRect(c);
         const fw = self.renderer.widthUi("Fix in settings.json") + 24;
         const fr: Rect = .{ .x = b.x + b.w - fw - 12, .y = b.y + (b.h - header_button_h) / 2, .w = fw, .h = header_button_h };
-        if (fr.contains(mx, my)) return self.openConfigFile("settings.json");
+        if (fr.contains(mx, my)) return @import("../workspace_windows.zig").Session.openSettingsFile(self, "settings.json");
         return;
     }
     if (!scrollRect(self, r).contains(mx, my)) return;
@@ -918,10 +922,10 @@ fn openNavEntry(self: *App, entry: NavEntry) void {
     const was_current = entry.page == currentPage(self);
     self.settings_category = @backingInt(entry.page);
     self.settings_row = 0;
-    self.settings_query_len = 0;
+    if (query(self).len > 0) return scrollToEntry(self, entry.page, entry.section);
     if (entry.section) |section| {
         setExpanded(self, entry.page, true);
-        scrollToSection(self, section);
+        scrollToEntry(self, entry.page, section);
     } else {
         setExpanded(self, entry.page, !(was_current and expanded(self, entry.page)));
         self.settings_scroll = 0;
@@ -933,7 +937,7 @@ fn copySettingsLink(self: *App, index: usize) !void {
     const link = std.fmt.bufPrint(&buf, "zid://settings/{s}", .{items[index].jsonpath}) catch return;
     const text = try self.gpa.dupeSentinel(u8, link, 0);
     defer self.gpa.free(text);
-    try sdl.clipboard.setText(text);
+    try self.writeClipboard(text);
     self.settings_copied = index;
     self.notice("Copied: {s}", .{link});
 }
@@ -988,17 +992,24 @@ fn revealNav(self: *App) void {
     if (top + nav_row_h > self.settings_nav_scroll + available) self.settings_nav_scroll = top + nav_row_h - available;
 }
 
-fn scrollToSection(self: *App, section: []const u8) void {
-    const lay = layout(self);
-    for (lay.slice()) |row| switch (row.kind) {
-        .header => |name| if (std.mem.eql(u8, name, section)) {
-            self.settings_scroll = row.y;
-            var copy = lay;
-            clampScroll(self, dialogRect(self), &copy);
+fn scrollToEntry(self: *App, page: Page, section: ?[]const u8) void {
+    var lay = layout(self);
+    var on_page = false;
+    for (lay.slice()) |row| {
+        const found = switch (row.kind) {
+            .title => |current| blk: {
+                on_page = current == page;
+                break :blk on_page and section == null;
+            },
+            .header => |name| on_page and section != null and std.mem.eql(u8, name, section.?),
+            .item => false,
+        };
+        if (found) {
+            self.settings_scroll = if (row.y <= title_h) 0 else row.y + content_pad_top;
+            clampScroll(self, dialogRect(self), &lay);
             return;
-        },
-        else => {},
-    };
+        }
+    }
 }
 
 pub fn typeText(self: *App, text: []const u8) void {
@@ -1024,7 +1035,7 @@ pub fn typeText(self: *App, text: []const u8) void {
     const n = @min(room, text.len);
     @memcpy(self.settings_query[self.settings_query_len..][0..n], text[0..n]);
     self.settings_query_len += n;
-    resetFocus(self);
+    searchChanged(self);
 }
 
 fn beginNumber(self: *App, id: Id) void {
@@ -1052,33 +1063,62 @@ fn commitNumber(self: *App, id: Id) !void {
     try self.saveAndApplySettings();
 }
 
+fn searchChanged(self: *App) void {
+    resetFocus(self);
+    self.settings_nav_scroll = 0;
+    self.settings_nav_index = 0;
+    const q = query(self);
+    if (q.len == 0) return;
+
+    var best: ?Item = null;
+    var best_score: i32 = std.math.minInt(i32);
+    for (items) |item| {
+        const score = matchScore(item, q) orelse continue;
+        if (score <= best_score) continue;
+        best = item;
+        best_score = score;
+    }
+    if (best) |item| {
+        self.settings_category = @backingInt(item.page);
+        setExpanded(self, item.page, true);
+        scrollToEntry(self, item.page, item.section);
+    }
+}
+
 fn resetFocus(self: *App) void {
     self.settings_row = 0;
     self.settings_scroll = 0;
     self.settings_dropdown = false;
 }
 
-pub fn handleKey(self: *App, key: sdl.keycode.Keycode) !void {
+pub fn handleKey(self: *App, key: ui.Key) !void {
     const lay = layout(self);
     var buf: [items.len]usize = undefined;
     const list = focusable(&lay, &buf);
     const focused = focusedItem(self, &lay);
-    const mods = sdl.keyboard.getModState();
-    const shift = mods.left_shift or mods.right_shift;
+    const mods = ui.modifiers;
+    const shift = mods.shift;
+    if (mods.control and !shift) {
+        if (key == .w) return self.closeSettings();
+        if (key == .m) {
+            if (self.settings_window) |win| win.minimize_window();
+            return;
+        }
+    }
 
     if (self.settings_editing_json) {
-        if (mods.left_control or mods.right_control) {
+        if (mods.control) {
             switch (key) {
                 .a => self.settings_replace_input = true,
                 .v => {
-                    const text = try sdl.clipboard.getText();
-                    defer sdl.free(text);
+                    const text = try self.readClipboard();
+                    defer self.gpa.free(text);
                     typeText(self, text);
                 },
                 .c, .x => {
                     const text = try self.gpa.dupeSentinel(u8, self.settings_number[0..self.settings_number_len], 0);
                     defer self.gpa.free(text);
-                    try sdl.clipboard.setText(text);
+                    try self.writeClipboard(text);
                     if (key == .x) self.settings_number_len = 0;
                 },
                 else => {},
@@ -1103,14 +1143,14 @@ pub fn handleKey(self: *App, key: sdl.keycode.Keycode) !void {
     }
     // Zed's SettingsWindow bindings: Ctrl+F search, Ctrl+, open file,
     // Ctrl+Shift+E toggle nav focus.
-    if (mods.left_control or mods.right_control) {
+    if (mods.control) {
         switch (key) {
             .f => {
                 self.settings_focus = .search;
                 self.settings_editing_number = false;
                 return;
             },
-            .comma => return self.openConfigFile("settings.json"),
+            .comma => return @import("../workspace_windows.zig").Session.openSettingsFile(self, "settings.json"),
             .e => if (shift) {
                 if (self.settings_focus == .nav) self.settings_focus = .controls else focusNav(self);
                 return;
@@ -1152,13 +1192,22 @@ pub fn handleKey(self: *App, key: sdl.keycode.Keycode) !void {
         }
         return;
     }
+    if (self.settings_focus == .search and (key == .down or (key == .tab and !shift))) {
+        var nav_buf: [max_nav]NavEntry = undefined;
+        if (navEntries(self, dialogRect(self), &nav_buf).len != 0) {
+            self.settings_focus = .nav;
+            self.settings_nav_index = 0;
+            revealNav(self);
+        }
+        return;
+    }
     switch (key) {
         .escape => self.closeSettings(),
         .backspace => if (self.settings_focus == .search and self.settings_query_len > 0) {
             var n = self.settings_query_len - 1;
             while (n > 0 and self.settings_query[n] & 0xc0 == 0x80) n -= 1;
             self.settings_query_len = n;
-            resetFocus(self);
+            searchChanged(self);
         },
         .tab => {
             if (self.settings_focus == .nav) {

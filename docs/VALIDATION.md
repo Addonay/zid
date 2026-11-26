@@ -1,3 +1,19 @@
+# Zui 0.4.0 scroll replay
+
+Zig 0.17.1, Debug, 1440×900, 220 requested editor frames. The fixture used a
+1,203-line Zig file and 400 additional project entries. Each run scrolled three
+logical rows per frame, then rendered a PNG. Both binaries used Zui 0.4.0.
+
+| Build | Five elapsed times in seconds | Median |
+| --- | --- | --- |
+| Compatibility fixes only | 16.89, 14.60, 15.49, 15.24, 14.90 | 15.24 s |
+| Indexed captures, retained shaping and frame coalescing | 10.18, 10.51, 10.38, 10.30, 10.22 | 10.30 s |
+| Batched glyph order and reduced repeat measurements | 7.96, 7.26, 8.01, 7.86, 7.96 | 7.96 s |
+
+The batched and unbatched optimized captures matched pixel for pixel. This
+replay times frame preparation and a final PNG capture. It does not measure
+native presentation cadence, input-to-photon latency, or a physical trackpad.
+
 # M1 validation — 2026-10-31
 
 Compiler: Zig 0.17.0. Normal Debug builds; no ReleaseFast substitution.

@@ -259,6 +259,8 @@ pub fn draw(self: *App) !void {
         try self.renderer.textSmall(self.message[0..self.message_len], text_x, baseline, t.text);
     } else if (doc != null and doc.?.large != null) {
         try self.renderer.textSmall("Large file: read-only", text_x, baseline, t.muted);
+    } else if (doc != null and doc.?.recovered_conflict) {
+        try self.renderer.textSmall("Recovered edits: file changed on disk", text_x, baseline, t.error_text);
     } else if (self.docPreview()) {
         try self.renderer.textSmall("Read-only preview: line exceeds 64 KiB", text_x, baseline, t.error_text);
     } else if (self.renderer.degraded) {

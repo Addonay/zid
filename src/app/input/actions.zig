@@ -1,7 +1,8 @@
 //! One responsibility per view/controller; application owns retained state.
 const std = @import("std");
-const sdl = @import("sdl3");
+const ui = @import("../../platform/ui.zig");
 const zid = @import("zid");
+const path_picker = @import("../views/path_picker.zig");
 const App = @import("../app.zig").App;
 const config = @import("../config.zig");
 const Rect = @import("../layout.zig").Rect;
@@ -13,8 +14,9 @@ pub fn pathDialog(self: *App, kind: @FieldType(App, "dialog")) !void {
         if (self.workspace.currentOrNull()) |doc| try self.path_input.appendSlice(self.gpa, doc.path orelse "");
     }
     self.dialog = kind;
+    try path_picker.refresh(self);
 }
-pub fn dialogKey(self: *App, key: sdl.keycode.Keycode) !void {
+pub fn dialogKey(self: *App, key: ui.Key) !void {
     if (self.dialog == .settings) {
         try @import("../views/settings_dialog.zig").handleKey(self, key);
         return;
@@ -22,51 +24,33 @@ pub fn dialogKey(self: *App, key: sdl.keycode.Keycode) !void {
     if (key == .escape) {
         self.dialog = .none;
         self.close_after_save = false;
+        if (self.quit_after_save) @import("../workspace_windows.zig").Session.cancelClose(self);
+        self.quit_after_save = false;
         return;
     }
     if (self.dialog == .open or self.dialog == .save) {
+        if (key == .up or key == .down) {
+            path_picker.move(self, key == .down);
+            return;
+        }
+        if (key == .tab) {
+            _ = try path_picker.complete(self, self.path_picker.selected orelse 0, true);
+            return;
+        }
+        if (key == .return_key) return confirmPath(self, self.dialog == .open and App.ctrlHeld());
         if (key == .backspace and self.path_input.items.len > 0) {
             var n = self.path_input.items.len - 1;
             while (n > 0 and self.path_input.items[n] & 0xc0 == 0x80) n -= 1;
             self.path_input.shrinkRetainingCapacity(n);
-        } else if (key == .return_key and self.path_input.items.len > 0) {
-            if (self.dialog == .open) {
-                const requested = try std.fs.path.resolve(self.gpa, &.{ self.workspace.root, self.path_input.items });
-                defer self.gpa.free(requested);
-                const stat = try std.Io.Dir.cwd().statFile(self.io, requested, .{});
-                if (stat.kind == .directory) try self.openProject(requested) else try self.workspace.open(self.path_input.items);
-            } else {
-                // Existing targets require an explicit overwrite choice.
-                const requested = try std.fs.path.resolve(self.gpa, &.{ self.workspace.root, self.path_input.items });
-                defer self.gpa.free(requested);
-                const approved_stat = std.Io.Dir.cwd().statFile(self.io, requested, .{}) catch |err| blk: {
-                    if (err != error.FileNotFound) return err;
-                    break :blk null;
-                };
-                const expectation: zid.Workspace.SaveExpectation = if (approved_stat) |stat| .{ .existing = zid.Document.DiskIdentity.fromStat(stat) } else .absent;
-                const exists = approved_stat != null;
-                if (exists and (self.workspace.current().path == null or !std.mem.eql(u8, requested, self.workspace.current().path.?))) {
-                    const buttons = [_]sdl.message_box.Button{ .{ .flags = .{ .mark_default_with_escape_key = true }, .value = 0, .text = "Cancel" }, .{ .flags = .{}, .value = 1, .text = "Replace" } };
-                    const data: sdl.message_box.BoxData = .{ .flags = .{ .warning_dialog = true }, .parent_window = self.window, .title = "Replace file?", .message = "This file exists. Replace its contents?", .buttons = &buttons, .color_scheme = null };
-                    const choice = try sdl.message_box.show(data);
-                    if (choice != 1) return;
-                }
-                try self.workspace.saveWithExpectation(self.path_input.items, expectation);
-                self.refreshProject() catch |err| self.notice("Saved; project refresh: {s}", .{@errorName(err)});
-            }
-            if (self.close_after_save) {
-                try self.workspace.closeActive();
-                self.close_after_save = false;
-                self.syntax_doc = std.math.maxInt(usize);
-            }
-            self.dialog = .none;
-            self.panel_focus = false;
-            self.message_len = 0;
+            try path_picker.refresh(self);
         } else if (key == .v and App.ctrlHeld()) {
-            const text = try sdl.clipboard.getText();
-            defer sdl.free(text);
-            try self.path_input.appendSlice(self.gpa, text);
-        } else if (key == .a and App.ctrlHeld()) self.path_input.clearRetainingCapacity();
+            const text = try self.readClipboard();
+            defer self.gpa.free(text);
+            try path_picker.insert(self, text);
+        } else if (key == .a and App.ctrlHeld()) {
+            self.path_input.clearRetainingCapacity();
+            try path_picker.refresh(self);
+        }
         return;
     }
     if (key == .d) {
@@ -75,7 +59,7 @@ pub fn dialogKey(self: *App, key: sdl.keycode.Keycode) !void {
             self.workspace.current().saved_revision = self.workspace.current().revision;
             try self.workspace.closeActive();
         }
-        self.syntax_doc = std.math.maxInt(usize);
+        self.panePresentation().syntax_document = null;
         self.dialog = .none;
     } else if (key == .s) {
         self.suppress_choice_text = true;
@@ -102,4 +86,40 @@ pub fn dialogKey(self: *App, key: sdl.keycode.Keycode) !void {
         }
         self.dialog = .none;
     }
+}
+
+pub fn confirmPath(self: *App, new_window: bool) !void {
+    if (self.path_picker.selected) |index| {
+        if (try path_picker.complete(self, index, self.dialog == .save) and self.dialog == .save) return;
+    }
+    if (self.path_input.items.len == 0) return;
+    const requested = try path_picker.resolve(self, self.path_input.items);
+    defer self.gpa.free(requested);
+
+    if (self.dialog == .open) {
+        if (new_window and !self.headless) {
+            try @import("../workspace_windows.zig").Session.newWindow(self, requested);
+        } else {
+            const stat = try std.Io.Dir.cwd().statFile(self.io, requested, .{});
+            if (stat.kind == .directory) try self.openProject(requested) else try self.workspace.open(requested);
+        }
+    } else {
+        const document = self.workspace.currentOrNull() orelse return error.NoDocument;
+        const approved_stat = std.Io.Dir.cwd().statFile(self.io, requested, .{}) catch |err| blk: {
+            if (err != error.FileNotFound) return err;
+            break :blk null;
+        };
+        const expectation: zid.Workspace.SaveExpectation = if (approved_stat) |stat| .{ .existing = zid.Document.DiskIdentity.fromStat(stat) } else .absent;
+        if (approved_stat != null and (document.path == null or !std.mem.eql(u8, requested, document.path.?))) {
+            try @import("../views/prompt.zig").replaceFile(self, requested, document.instance_id, expectation);
+            self.dialog = .none;
+            return;
+        }
+        try self.workspace.saveWithExpectation(requested, expectation);
+        self.refreshProject() catch |err| self.notice("Saved; project refresh: {s}", .{@errorName(err)});
+    }
+    self.dialog = .none;
+    try @import("../workspace_actions.zig").finishInWindowSave(self);
+    self.panel_focus = false;
+    self.message_len = 0;
 }

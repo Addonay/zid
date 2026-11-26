@@ -1,6 +1,6 @@
 //! One responsibility per view/controller; application owns retained state.
 const std = @import("std");
-const sdl = @import("sdl3");
+const ui = @import("../../platform/ui.zig");
 const zid = @import("zid");
 const App = @import("../app.zig").App;
 const config = @import("../config.zig");
@@ -80,6 +80,7 @@ fn slotWidth(count: usize) f32 {
     return slot_pad * 2 + n * slot_button + (n - 1) * slot_gap + 1;
 }
 fn paneFocused(self: *App) bool {
+    if (self.drawingPassivePane()) return false;
     return switch (@import("../input/commands.zig").focus(self)) {
         .editor, .workspace, .buffer_search => true,
         else => false,
@@ -112,28 +113,48 @@ fn buttons(self: *App, bar: Rect, out: *[5]ButtonHit) []ButtonHit {
     return out[0..n];
 }
 pub fn buttonAt(self: *App, mx: f32, my: f32) !?BarButton {
-    const bar = try self.layout.rect(self.layout.tabs);
+    var bar = try self.layout.rect(self.layout.tabs);
+    bar.h = @min(bar.h, 32);
     var buf: [5]ButtonHit = undefined;
     for (buttons(self, bar, &buf)) |hit| if (hit.rect.contains(mx, my)) return hit.button;
     return null;
 }
 pub fn clickButton(self: *App, button: BarButton) !void {
     switch (button) {
-        // Navigation history is not recorded yet, so both buttons stay disabled.
-        .back, .forward => {},
+        .back => try self.runCommand(.@"pane::GoBack"),
+        .forward => try self.runCommand(.@"pane::GoForward"),
         .new => try self.runCommand(.@"workspace::NewFile"),
-        .split => self.notice("Split panes are not implemented yet", .{}),
-        .zoom => self.notice("Pane zoom is not implemented yet", .{}),
+        .split => {
+            const menu = @import("context_menu.zig");
+            const tabs = try self.layout.rect(self.layout.tabs);
+            var choices: menu.Menu = .{ .x = self.mouse_x, .y = tabs.y + tabs.h, .anchor = .top_right };
+            choices.action("Split Up", "pane::SplitUp");
+            choices.action("Split Down", "pane::SplitDown");
+            choices.action("Split Left", "pane::SplitLeft");
+            choices.action("Split Right", "pane::SplitRight");
+            menu.open(self, choices);
+        },
+        .zoom => try self.runCommand(.@"workspace::ToggleZoom"),
     }
 }
 
+const Row = enum { combined, pinned, unpinned };
+
 pub fn drawTabs(self: *App) !void {
     const full = try self.layout.rect(self.layout.tabs);
+    const separate = self.paneHasSeparateTabRows(self.drawing_pane orelse self.pane_views.active);
+    if (separate) {
+        const top_height = @min(full.h, 32);
+        try drawRow(self, .{ .x = full.x, .y = full.y, .w = full.w, .h = top_height }, .pinned);
+        if (full.h > top_height) try drawRow(self, .{ .x = full.x, .y = full.y + top_height, .w = full.w, .h = full.h - top_height }, .unpinned);
+    } else try drawRow(self, full, .combined);
+}
+
+fn drawRow(self: *App, full: Rect, row: Row) !void {
     const t = self.settings.theme;
-    self.tab_hits.clearRetainingCapacity();
     try self.fill(full, t.tab_bar);
     try self.renderer.rect(full.x, full.y + full.h - 1, full.w, 1, t.border);
-    {
+    if (row != .unpinned) {
         var buf: [5]ButtonHit = undefined;
         const start_w = slotWidth(startCount(self));
         const end_w = slotWidth(endCount(self));
@@ -145,10 +166,14 @@ pub fn drawTabs(self: *App) !void {
                 .forward => .{ "Go Forward", "pane::GoForward" },
                 .new => .{ "New...", "" },
                 .split => .{ "Split Pane", "" },
-                .zoom => .{ "Zoom In", "workspace::ToggleZoom" },
+                .zoom => .{ if (self.zoomed_pane != null) "Zoom Out" else "Zoom In", "workspace::ToggleZoom" },
             };
             @import("tooltip.zig").register(self, .{ .rect = hit.rect, .title = tip[0], .action = tip[1] });
-            const disabled = hit.button == .back or hit.button == .forward;
+            const disabled = switch (hit.button) {
+                .back => self.drawingPassivePane() or !self.workspace.canNavigate(true),
+                .forward => self.drawingPassivePane() or !self.workspace.canNavigate(false),
+                else => false,
+            };
             if (!disabled and hit.rect.contains(self.mouse_x, self.mouse_y)) try self.renderer.roundRect(hit.rect.x, hit.rect.y, hit.rect.w, hit.rect.h, 4, t.ghost_element_hover);
             const name = switch (hit.button) {
                 .back => "ui:arrow_left",
@@ -162,23 +187,57 @@ pub fn drawTabs(self: *App) !void {
             try self.renderer.icon(icons.svg(name), hit.rect.x + 4, hit.rect.y + 4, 14, color);
         }
     }
-    const start_w = slotWidth(startCount(self));
-    const bar: Rect = .{ .x = full.x + start_w, .y = full.y, .w = @max(0, full.w - start_w - slotWidth(endCount(self))), .h = full.h };
+    const start_w = if (row == .unpinned) 0 else slotWidth(startCount(self));
+    const end_w = if (row == .unpinned) 0 else slotWidth(endCount(self));
+    const bar: Rect = .{ .x = full.x + start_w, .y = full.y, .w = @max(0, full.w - start_w - end_w), .h = full.h };
     self.clip(bar);
     defer self.renderer.setClip(null);
-    self.tabs_first = @min(self.tabs_first, self.workspace.active);
-    // Ensure the active tab is visible, even when many documents are open.
-    var needed: f32 = 0;
-    for (self.workspace.documents.items[self.tabs_first..if (self.workspace.documents.items.len > 0) self.workspace.active + 1 else 0]) |doc| needed += self.tabWidth(&doc);
-    while (needed > bar.w and self.tabs_first < self.workspace.active) {
-        needed -= self.tabWidth(&self.workspace.documents.items[self.tabs_first]);
-        self.tabs_first += 1;
+    const presentation = self.panePresentation();
+    const count = self.paneTabCount();
+    const active_slot = self.paneActiveSlot();
+    const pinned_count = self.panePinnedCount();
+    presentation.pinned_first = @min(presentation.pinned_first, pinned_count -| 1);
+    presentation.tabs_first = std.math.clamp(presentation.tabs_first, pinned_count, count);
+    const onboarding_width: f32 = if (row != .pinned and !self.drawingPassivePane() and self.onboarding != null)
+        @min(self.renderer.widthUi(self.onboarding.?.kind.label()) + padding_x + start_slot + 26, bar.w)
+    else
+        0;
+    const available = @max(0, bar.w - onboarding_width);
+    // Reveal the active item in its row, including when pinned tabs overflow.
+    if (active_slot < pinned_count and row != .unpinned) {
+        presentation.pinned_first = @min(presentation.pinned_first, active_slot);
+        var needed: f32 = 0;
+        for (presentation.pinned_first..active_slot + 1) |slot| {
+            if (self.paneTabIndex(slot)) |index| needed += self.tabWidth(&self.workspace.documents.items[index]);
+        }
+        while (needed > available and presentation.pinned_first < active_slot) {
+            if (self.paneTabIndex(presentation.pinned_first)) |index| needed -= self.tabWidth(&self.workspace.documents.items[index]);
+            presentation.pinned_first += 1;
+        }
+    } else if (active_slot >= pinned_count and active_slot < count and row != .pinned) {
+        presentation.tabs_first = @min(presentation.tabs_first, active_slot);
+        var needed: f32 = 0;
+        if (row == .combined) for (presentation.pinned_first..pinned_count) |slot| {
+            if (self.paneTabIndex(slot)) |index| needed += self.tabWidth(&self.workspace.documents.items[index]);
+        };
+        for (presentation.tabs_first..active_slot + 1) |slot| {
+            if (self.paneTabIndex(slot)) |index| needed += self.tabWidth(&self.workspace.documents.items[index]);
+        }
+        while (needed > available and presentation.tabs_first < active_slot) {
+            if (self.paneTabIndex(presentation.tabs_first)) |index| needed -= self.tabWidth(&self.workspace.documents.items[index]);
+            presentation.tabs_first += 1;
+        }
+        if (row == .combined) while (needed > available and presentation.pinned_first < pinned_count) {
+            if (self.paneTabIndex(presentation.pinned_first)) |index| needed -= self.tabWidth(&self.workspace.documents.items[index]);
+            presentation.pinned_first += 1;
+        };
     }
     var x = bar.x;
     // The onboarding page is a pane item ahead of the documents (Zed opens it as the
     // first item of a new workspace). Labels never carry a file icon.
-    self.onboarding_tab = .{};
-    if (self.onboarding) |state| {
+    if (!self.drawingPassivePane() and row != .pinned) self.onboarding_tab = .{};
+    if (row != .pinned and !self.drawingPassivePane() and self.onboarding != null) {
+        const state = self.onboarding.?;
         const label = state.kind.label();
         const w = @min(self.renderer.widthUi(label) + padding_x + start_slot + 26, bar.w);
         const r: Rect = .{ .x = x, .y = bar.y, .w = w, .h = bar.h };
@@ -193,12 +252,22 @@ pub fn drawTabs(self: *App) !void {
         self.onboarding_tab = r;
         x += w;
     }
-    for (self.workspace.documents.items[self.tabs_first..], self.tabs_first..) |*doc, index| {
-        if (x >= bar.x + bar.w) break;
-        const w = @min(self.tabWidth(doc), @max(0, bar.x + bar.w - x));
+    // Reserve room for the active keymap item when document tabs overflow.
+    const keymap_active = row != .pinned and !self.drawingPassivePane() and self.keymap_editor_open;
+    const keymap_width = if (keymap_active) @min(self.renderer.widthUi("Keymap Editor") + 72, @max(0, bar.x + bar.w - x)) else 0;
+    const document_end = bar.x + bar.w - keymap_width;
+    const visible_pinned = if (row == .unpinned) 0 else pinned_count - presentation.pinned_first;
+    const visible_unpinned = if (row == .pinned) 0 else count - presentation.tabs_first;
+    for (0..visible_pinned + visible_unpinned) |visible_slot| {
+        const pinned = visible_slot < visible_pinned;
+        const slot = if (pinned) presentation.pinned_first + visible_slot else presentation.tabs_first + (visible_slot - visible_pinned);
+        if (x >= document_end) break;
+        const index = self.paneTabIndex(slot) orelse continue;
+        const doc = &self.workspace.documents.items[index];
+        const w = @min(self.tabWidth(doc), @max(0, document_end - x));
         const r: Rect = .{ .x = x, .y = bar.y, .w = w, .h = bar.h };
         const g = geometry(r);
-        const is_active = index == self.workspace.active and !self.keymap_editor_open and !(if (self.onboarding) |o| o.active else false);
+        const is_active = index == self.workspace.active and (self.drawingPassivePane() or (!self.keymap_editor_open and !(if (self.onboarding) |o| o.active else false)));
         // Zed's inactive tabs keep their 1px bottom border; active tabs open into the editor.
         if (is_active) {
             try self.fill(r, t.active_tab);
@@ -213,7 +282,14 @@ pub fn drawTabs(self: *App) !void {
         self.clip(bar);
         // `show_close_button: "hover"`: the close button is `visible_on_hover` for every
         // tab; a dirty item shows its dot in the same slot otherwise.
-        if (r.contains(self.mouse_x, self.mouse_y)) try self.renderer.icon(icons.svg("close"), g.close_icon_x, g.close_icon_y, 14, t.muted) else if (doc.dirty()) try self.renderer.icon(icons.svg("circle"), g.dirty_dot_x, g.dirty_dot_y, 10, t.muted);
+        if (pinned) {
+            try self.renderer.icon(icons.svg("ui:pin"), g.close_icon_x, g.close_icon_y, 14, t.muted);
+            if (doc.dirty() and !self.settings.tab_file_icons) try self.renderer.icon(icons.svg("circle"), g.icon_x, centredY(r, 10), 10, t.muted);
+        } else if (r.contains(self.mouse_x, self.mouse_y)) {
+            try self.renderer.icon(icons.svg("close"), g.close_icon_x, g.close_icon_y, 14, t.muted);
+        } else if (doc.dirty()) {
+            try self.renderer.icon(icons.svg("circle"), g.dirty_dot_x, g.dirty_dot_y, 10, t.muted);
+        }
         // Zed's tab tooltip is the item's full path.
         if (doc.path) |path| {
             // Paths under $HOME are shown with `~` (Zed `tildify`).
@@ -224,11 +300,14 @@ pub fn drawTabs(self: *App) !void {
                 path;
             @import("tooltip.zig").register(self, .{ .rect = r, .title = shown });
         }
-        try self.tab_hits.append(self.gpa, .{ .rect = r, .index = index });
+        if (pinned and closeHit(r, self.mouse_x, self.mouse_y)) {
+            @import("tooltip.zig").register(self, .{ .rect = g.end_slot, .title = "Unpin Tab", .action = "pane::TogglePinTab" });
+        }
+        try self.tab_hits.append(self.gpa, .{ .rect = r, .index = index, .pane = self.drawing_pane orelse self.pane_views.active });
         x += w;
     }
     // The keymap editor is a workspace item like in Zed; it has no document behind it.
-    if (self.keymap_editor_open and x < bar.x + bar.w) {
+    if (row != .pinned and !self.drawingPassivePane() and self.keymap_editor_open and x < bar.x + bar.w) {
         const label = "Keymap Editor";
         const w = @min(self.renderer.widthUi(label) + 72, bar.x + bar.w - x);
         const g = geometry(.{ .x = x, .y = bar.y, .w = w, .h = bar.h });

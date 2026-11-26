@@ -7,7 +7,6 @@
 //! how the global `up` -> `menu::SelectPrevious` coexists with the editor's `up`.
 //! `focusPath` builds the context path (Workspace > Pane > Editor, Workspace > ProjectPanel, ...).
 const std = @import("std");
-const sdl = @import("sdl3");
 const zid = @import("zid");
 const App = @import("../app.zig").App;
 const keymap = @import("../keymap.zig");
@@ -22,6 +21,25 @@ pub const Command = enum {
     @"workspace::SaveAs",
     @"workspace::SaveAll",
     @"workspace::NewFile",
+    @"workspace::NewWindow",
+    @"workspace::ActivateNextWindow",
+    @"workspace::ActivatePreviousWindow",
+    @"workspace::ActivatePane",
+    @"workspace::ActivatePaneLeft",
+    @"workspace::ActivatePaneRight",
+    @"workspace::ActivatePaneUp",
+    @"workspace::ActivatePaneDown",
+    @"workspace::ToggleZoom",
+    @"pane::SplitLeft",
+    @"pane::SplitRight",
+    @"pane::SplitUp",
+    @"pane::SplitDown",
+    @"pane::SplitAndMoveLeft",
+    @"pane::SplitAndMoveRight",
+    @"pane::SplitAndMoveUp",
+    @"pane::SplitAndMoveDown",
+    @"workspace::MoveItemToPane",
+    @"workspace::MoveItemToPaneInDirection",
     @"workspace::OpenFiles",
     @"workspace::Open",
     @"workspace::ToggleLeftDock",
@@ -39,6 +57,7 @@ pub const Command = enum {
     @"zed::ResetBufferFontSize",
     @"zed::ToggleFullScreen",
     @"zid::ReloadConfiguration",
+    @"zid::ToggleDatabase",
     @"file_finder::Toggle",
     @"command_palette::Toggle",
     @"go_to_line::Toggle",
@@ -58,6 +77,11 @@ pub const Command = enum {
     @"search::FocusSearch",
     // panes / tabs
     @"pane::CloseActiveItem",
+    @"pane::TogglePinTab",
+    @"pane::UnpinAllTabs",
+    @"pane::GoBack",
+    @"pane::GoForward",
+    @"pane::ReopenClosedItem",
     @"pane::CloseAllItems",
     @"pane::CloseCleanItems",
     @"pane::CloseOtherItems",
@@ -85,6 +109,7 @@ pub const Command = enum {
     // editor
     @"editor::Hover",
     @"editor::GoToDefinition",
+    @"editor::SaveLocation",
     @"editor::Cancel",
     @"editor::Backspace",
     @"editor::Delete",
@@ -160,9 +185,9 @@ pub const Focus = enum { workspace, project_edit, editor, buffer_search, project
 pub fn focus(app: *const App) Focus {
     // Settings-window keys route straight to the settings view; a windowed
     // settings session must not steal the main window's command context.
+    if (app.prompt != null) return .prompt;
     if (app.dialog == .settings and app.settings_window == null) return .settings;
     if (app.dialog != .none and app.dialog != .settings) return .path_dialog;
-    if (app.prompt != null) return .prompt;
     if (app.context_menu != null) return .context_menu;
     switch (app.modal) {
         .none => {},
@@ -302,14 +327,24 @@ pub fn available(app: *App, c: Command) bool {
         else => false,
     };
     if (isMenu(c)) return switch (f) {
-        .picker, .keymap_editor => c != .@"menu::SecondaryConfirm" and c != .@"menu::SelectChild" and c != .@"menu::SelectParent",
+        .picker => c != .@"menu::SelectChild" and c != .@"menu::SelectParent" and
+            (c != .@"menu::SecondaryConfirm" or app.modal.picker.kind == .recent_projects),
+        .keymap_editor => c != .@"menu::SecondaryConfirm" and c != .@"menu::SelectChild" and c != .@"menu::SelectParent",
         .prompt => c != .@"menu::SelectChild" and c != .@"menu::SelectParent",
         .context_menu => true,
         .project_edit, .go_to_line => c == .@"menu::Confirm" or c == .@"menu::Cancel",
         .project_panel => c == .@"menu::SelectNext" or c == .@"menu::SelectPrevious" or c == .@"menu::Cancel" or c == .@"menu::Confirm" or c == .@"menu::SelectFirst" or c == .@"menu::SelectLast",
         else => false,
     };
+    const pane_context = f == .workspace or f == .editor or f == .buffer_search or f == .project_panel or f == .onboarding;
     return switch (c) {
+        .@"workspace::ActivatePane", .@"workspace::ActivatePaneLeft", .@"workspace::ActivatePaneRight", .@"workspace::ActivatePaneUp", .@"workspace::ActivatePaneDown", .@"workspace::ToggleZoom", .@"pane::SplitLeft", .@"pane::SplitRight", .@"pane::SplitUp", .@"pane::SplitDown" => pane_context,
+        .@"pane::SplitAndMoveLeft", .@"pane::SplitAndMoveRight", .@"pane::SplitAndMoveUp", .@"pane::SplitAndMoveDown", .@"workspace::MoveItemToPane", .@"workspace::MoveItemToPaneInDirection" => pane_context and app.workspace.currentOrNull() != null,
+        .@"pane::UnpinAllTabs" => pane_context and app.panePinnedCount() > 0,
+        .@"pane::TogglePinTab" => pane_context and app.workspace.currentOrNull() != null,
+        .@"pane::GoBack" => pane_context and app.workspace.canNavigate(true),
+        .@"pane::GoForward" => pane_context and app.workspace.canNavigate(false),
+        .@"pane::ReopenClosedItem" => pane_context and app.workspace.canReopenClosed(),
         .@"buffer_search::Deploy", .@"buffer_search::DeployReplace" => f == .editor or f == .buffer_search,
         .@"search::ToggleReplace", .@"search::ToggleCaseSensitive" => f == .buffer_search,
         .@"search::ReplaceNext" => f == .buffer_search and app.replace_open and !app.docPreview() and app.workspace.currentOrNull() != null and app.workspace.current().large == null,
@@ -440,9 +475,11 @@ pub fn run(app: *App, c: Command, arg: ?std.json.Value) anyerror!void {
             app.panel_open = !app.panel_open;
             app.panel_focus = false;
         },
-        .@"workspace::CloseWindow", .@"zed::Quit" => {
-            try wa.quit(app);
-        },
+        .@"workspace::NewWindow" => try @import("../workspace_windows.zig").Session.newWindow(app, null),
+        .@"workspace::ActivateNextWindow" => @import("../workspace_windows.zig").Session.activateOther(app, true),
+        .@"workspace::ActivatePreviousWindow" => @import("../workspace_windows.zig").Session.activateOther(app, false),
+        .@"workspace::CloseWindow" => try @import("../workspace_windows.zig").Session.closeWindow(app),
+        .@"zed::Quit" => try @import("../workspace_windows.zig").Session.requestQuit(app),
         .@"zed::OpenSettings" => @import("../views/settings_dialog.zig").open(app),
         .@"zed::OpenSettingsFile" => try app.openConfigFile("settings.json"),
         .@"zed::OpenKeymap" => try app.openKeymapEditor(),
@@ -464,14 +501,25 @@ pub fn run(app: *App, c: Command, arg: ?std.json.Value) anyerror!void {
             app.settings.font_size = next;
             if (argBool(arg, "persist", false)) try app.saveAndApplySettings();
         },
-        .@"zed::ToggleFullScreen" => try app.window.setFullscreen(!app.window.getFlags().fullscreen),
+        .@"zed::ToggleFullScreen" => app.window.toggle_fullscreen(),
+        .@"zid::ToggleDatabase" => {
+            if (app.database.open) app.database.cancel(app.io);
+            app.database.open = !app.database.open;
+        },
         .@"zid::ReloadConfiguration" => {
             try app.reloadConfig();
             app.notice("Configuration reloaded", .{});
         },
         .@"file_finder::Toggle" => try app.togglePicker(.file_finder),
         .@"command_palette::Toggle" => try app.togglePicker(.command_palette),
-        .@"projects::OpenRecent" => try app.togglePicker(.recent_projects),
+        .@"projects::OpenRecent" => {
+            try app.togglePicker(.recent_projects);
+            if (app.modal == .picker) if (arg) |value| {
+                if (value == .object) if (value.object.get("create_new_window")) |field| {
+                    if (field == .bool) app.modal.picker.open_in_new_window = field.bool;
+                };
+            };
+        },
         .@"tab_switcher::Toggle" => try app.togglePicker(.tab_switcher),
         .@"go_to_line::Toggle" => app.toggleGoToLine(),
         .@"project_panel::ToggleFocus" => {
@@ -493,23 +541,71 @@ pub fn run(app: *App, c: Command, arg: ?std.json.Value) anyerror!void {
                 return;
             }
             if (doc == null) return;
+            if (!argBool(arg, "close_pinned", false) and app.tabPinned(app.workspace.active)) return app.activateUnpinnedTab();
             try wa.closeItem(app, app.workspace.active);
         },
-        .@"pane::CloseAllItems" => try wa.closeTabs(app, .all, app.workspace.active),
-        .@"pane::CloseCleanItems" => try wa.closeTabs(app, .clean, app.workspace.active),
-        .@"pane::CloseOtherItems" => try wa.closeTabs(app, .others, app.workspace.active),
-        .@"pane::CloseItemsToTheLeft" => try wa.closeTabs(app, .left, app.workspace.active),
-        .@"pane::CloseItemsToTheRight" => try wa.closeTabs(app, .right, app.workspace.active),
-        .@"pane::ActivateNextItem" => if (doc != null) {
-            app.workspace.active = (app.workspace.active + 1) % app.workspace.documents.items.len;
+        .@"pane::TogglePinTab" => if (doc != null) app.togglePinTab(app.workspace.active),
+        .@"pane::UnpinAllTabs" => if (app.pane_views.pane(app.pane_views.active)) |pane| {
+            for (pane.views.items[0..pane.pinnedCount()]) |*view| view.pinned = false;
         },
-        .@"pane::ActivatePreviousItem" => if (doc != null) {
-            app.workspace.active = (app.workspace.active + app.workspace.documents.items.len - 1) % app.workspace.documents.items.len;
+        .@"pane::CloseAllItems" => try wa.closeTabs(app, .all, app.workspace.active, argBool(arg, "close_pinned", false)),
+        .@"pane::CloseCleanItems" => try wa.closeTabs(app, .clean, app.workspace.active, argBool(arg, "close_pinned", false)),
+        .@"pane::CloseOtherItems" => try wa.closeTabs(app, .others, app.workspace.active, argBool(arg, "close_pinned", false)),
+        .@"pane::CloseItemsToTheLeft" => try wa.closeTabs(app, .left, app.workspace.active, argBool(arg, "close_pinned", false)),
+        .@"pane::CloseItemsToTheRight" => try wa.closeTabs(app, .right, app.workspace.active, argBool(arg, "close_pinned", false)),
+        .@"pane::ActivateNextItem", .@"pane::ActivatePreviousItem" => {
+            const count = app.paneTabCount();
+            if (count != 0) {
+                const step: usize = if (c == .@"pane::ActivateNextItem") 1 else count - 1;
+                if (app.paneTabIndex((app.paneActiveSlot() + step) % count)) |i| try app.selectPaneTab(i);
+            }
         },
-        .@"pane::ActivateItem" => if (argInt(arg)) |i| {
-            if (i < app.workspace.documents.items.len) app.workspace.active = i;
+        .@"pane::ActivateItem" => if (argInt(arg)) |slot| {
+            if (app.paneTabIndex(slot)) |index| try app.selectPaneTab(index);
         },
-        .@"pane::ActivateLastItem" => app.workspace.active = app.workspace.documents.items.len -| 1,
+        .@"pane::ActivateLastItem" => if (app.paneTabIndex(app.paneTabCount() -| 1)) |index| try app.selectPaneTab(index),
+        .@"pane::SplitAndMoveLeft" => try app.moveActiveToSplit(.left),
+        .@"pane::SplitAndMoveRight" => try app.moveActiveToSplit(.right),
+        .@"pane::SplitAndMoveUp" => try app.moveActiveToSplit(.up),
+        .@"pane::SplitAndMoveDown" => try app.moveActiveToSplit(.down),
+        .@"workspace::MoveItemToPane" => {
+            const value = if (arg) |args| if (args == .object) args.object.get("destination") else null else null;
+            try app.moveActiveToPaneIndex(argInt(value) orelse 1, argBool(arg, "clone", false), argBool(arg, "focus", true));
+        },
+        .@"workspace::MoveItemToPaneInDirection" => {
+            const value = if (arg) |args| if (args == .object) args.object.get("direction") else null else null;
+            const direction = if (value) |dir| blk: {
+                if (dir != .string) return error.InvalidPaneDirection;
+                break :blk std.meta.stringToEnum(@import("../pane_tree.zig").Direction, dir.string) orelse return error.InvalidPaneDirection;
+            } else .right;
+            try app.moveActiveToPaneDirection(direction, argBool(arg, "clone", false), argBool(arg, "focus", true));
+        },
+        .@"pane::SplitLeft" => try app.splitPane(.left),
+        .@"pane::SplitRight" => try app.splitPane(.right),
+        .@"pane::SplitUp" => try app.splitPane(.up),
+        .@"pane::SplitDown" => try app.splitPane(.down),
+        .@"workspace::ActivatePaneLeft" => try app.activatePaneDirection(.left),
+        .@"workspace::ActivatePaneRight" => try app.activatePaneDirection(.right),
+        .@"workspace::ActivatePaneUp" => try app.activatePaneDirection(.up),
+        .@"workspace::ActivatePaneDown" => try app.activatePaneDirection(.down),
+        .@"workspace::ActivatePane" => if (argInt(arg)) |index| try app.activatePaneIndex(index),
+        .@"workspace::ToggleZoom" => try app.togglePaneZoom(),
+        .@"pane::GoBack", .@"pane::GoForward", .@"pane::ReopenClosedItem" => {
+            if (c == .@"pane::ReopenClosedItem") {
+                if (!app.workspace.canReopenClosed()) return;
+                try app.workspace.reopenClosed();
+            } else {
+                const backwards = c == .@"pane::GoBack";
+                if (!app.workspace.canNavigate(backwards)) return;
+                try app.workspace.navigate(backwards);
+            }
+            try app.pane_views.adoptNavigation(app.workspace);
+            _ = app.dismissHover();
+            app.panel_focus = false;
+            app.keymap_editor_open = false;
+            onboarding.deactivate(app);
+            app.caret_visible = true;
+        },
         .@"menu::SelectNext", .@"menu::SelectPrevious", .@"menu::SelectFirst", .@"menu::SelectLast", .@"menu::Confirm", .@"menu::SecondaryConfirm", .@"menu::Cancel", .@"menu::SelectChild", .@"menu::SelectParent" => try app.menuCommand(c),
         .@"project_panel::CollapseSelectedEntry" => try app.collapseOrParentProject(),
         .@"project_panel::ExpandSelectedEntry" => try app.expandOrEnterProject(),
@@ -525,12 +621,13 @@ pub fn run(app: *App, c: Command, arg: ?std.json.Value) anyerror!void {
         .@"project_panel::NewDirectory" => try @import("../project_edit.zig").begin(app, true),
         else => try runEditor(app, doc orelse return, c, arg, page),
     }
-    app.tabs_first = @min(app.tabs_first, app.workspace.active);
     if (focus(app) == .project_panel) app.keepPanelVisible();
 }
 
 fn runEditor(app: *App, doc: *zid.Document, c: Command, arg: ?std.json.Value, page: i32) !void {
     const gpa = app.gpa;
+    const before = app.workspace.navigationPosition();
+    const revision = doc.revision;
     var reveal = true;
     switch (c) {
         .@"editor::Hover" => {
@@ -540,6 +637,10 @@ fn runEditor(app: *App, doc: *zid.Document, c: Command, arg: ?std.json.Value, pa
         .@"editor::GoToDefinition" => {
             app.requestDefinition();
             reveal = false;
+        },
+        .@"editor::SaveLocation" => {
+            if (before) |origin| app.workspace.recordJump(origin);
+            return;
         },
         .@"editor::Cancel" => {
             if (app.dismissHover()) return;
@@ -570,7 +671,7 @@ fn runEditor(app: *App, doc: *zid.Document, c: Command, arg: ?std.json.Value, pa
             const text = try gpa.allocSentinel(u8, range.end - range.start, 0);
             defer gpa.free(text);
             doc.buffer.copy(range.start, text);
-            try sdl.clipboard.setText(text);
+            try app.writeClipboard(text);
             app.clipboard_whole_line = range.whole_line;
             if (c == .@"editor::Cut") {
                 try doc.replaceRange(range.start, range.end, "");
@@ -578,8 +679,8 @@ fn runEditor(app: *App, doc: *zid.Document, c: Command, arg: ?std.json.Value, pa
             }
         },
         .@"editor::Paste" => {
-            const text = try sdl.clipboard.getText();
-            defer sdl.free(text);
+            const text = try app.readClipboard();
+            defer app.gpa.free(text);
             const sel = doc.selection();
             // A whole line copied without a selection pastes above the current line, like Zed.
             if (app.clipboard_whole_line and sel.start == sel.end and std.mem.endsWith(u8, text, "\n")) {
@@ -616,7 +717,7 @@ fn runEditor(app: *App, doc: *zid.Document, c: Command, arg: ?std.json.Value, pa
                 .@"editor::LineUp" => -1,
                 else => 1,
             };
-            doc.scroll_line = @intCast(std.math.clamp(@as(i64, @intCast(doc.scroll_line)) + delta, 0, @as(i64, @intCast(doc.lineCount() - 1))));
+            doc.scrollBy(@floatFromInt(delta), 0);
             reveal = false;
         },
         .@"editor::MoveToPreviousWordStart", .@"editor::MoveToPreviousSubwordStart" => doc.move(ed.previousWordStart(doc, doc.cursor), false),
@@ -648,11 +749,12 @@ fn runEditor(app: *App, doc: *zid.Document, c: Command, arg: ?std.json.Value, pa
         .@"editor::ToggleComments" => try ed.toggleComments(doc, gpa, lineComment(doc.path orelse "")),
         .@"editor::JoinLines" => try ed.joinLines(doc, gpa),
         .@"editor::CopyPath" => if (doc.path) |path| {
-            try sdl.clipboard.setText(path);
+            try app.writeClipboard(path);
             app.notice("Copied {s}", .{path});
         },
         else => {},
     }
+    if (doc.revision == revision) if (before) |origin| app.recordEditorJump(origin);
     if (reveal) try app.revealCursor();
 }
 
@@ -677,8 +779,8 @@ fn runLineInput(app: *App, input: *LineInput, c: Command) !void {
         .@"editor::DeleteToNextWordEnd", .@"editor::DeleteToNextSubwordEnd" => input.deleteWordRight(),
         .@"editor::DeleteToBeginningOfLine" => input.deleteToStart(),
         .@"editor::Paste" => {
-            const text = try sdl.clipboard.getText();
-            defer sdl.free(text);
+            const text = try app.readClipboard();
+            defer app.gpa.free(text);
             input.insert(text);
         },
         .@"editor::Copy", .@"editor::Cut" => {
@@ -687,7 +789,7 @@ fn runLineInput(app: *App, input: *LineInput, c: Command) !void {
             var buf: [257]u8 = undefined;
             @memcpy(buf[0 .. sel.end - sel.start], input.text()[sel.start..sel.end]);
             buf[sel.end - sel.start] = 0;
-            try sdl.clipboard.setText(buf[0 .. sel.end - sel.start :0]);
+            try app.writeClipboard(buf[0 .. sel.end - sel.start :0]);
             if (c == .@"editor::Cut") input.insert("");
         },
         else => return,

@@ -12,6 +12,7 @@ pub const Document = struct {
     cursor: usize = 0,
     anchor: usize = 0,
     scroll_line: usize = 0,
+    scroll_fraction: f32 = 0,
     scroll_x: f32 = 0,
     history: std.ArrayList(Edit) = .empty,
     history_index: usize = 0,
@@ -26,7 +27,32 @@ pub const Document = struct {
     /// and the empty text buffer is never edited (Zed opens images as `ImageView`).
     image: bool = false,
     disk_identity: ?DiskIdentity = null,
+    recovered_conflict: bool = false,
     large: ?LargeState = null,
+
+    pub const ScrollPosition = struct {
+        line: usize,
+        fraction: f32,
+
+        pub fn shift(self: ScrollPosition, rows: f32, line_count: usize) ScrollPosition {
+            const base = @as(f64, @floatFromInt(self.line)) + @as(f64, self.fraction);
+            const end: f64 = @floatFromInt(line_count -| 1);
+            const adjusted = std.math.clamp(base + @as(f64, rows), 0, end);
+            const line = @floor(adjusted);
+            return .{ .line = @intFromFloat(line), .fraction = @min(0.99999994, @as(f32, @floatCast(adjusted - line))) };
+        }
+
+        pub fn clampedFraction(line: usize, fraction: f32, line_count: usize) f32 {
+            return if (line >= line_count -| 1 or !std.math.isFinite(fraction)) 0 else std.math.clamp(fraction, 0, 0.99999994);
+        }
+    };
+
+    pub fn scrollBy(self: *Document, rows: f32, horizontal: f32) void {
+        const position = (ScrollPosition{ .line = self.scroll_line, .fraction = self.scroll_fraction }).shift(rows, self.lineCount());
+        self.scroll_line = position.line;
+        self.scroll_fraction = position.fraction;
+        self.scroll_x = @max(0, self.scroll_x + horizontal);
+    }
 
     pub const LargeState = struct {
         worker: *@import("../text/large_worker.zig").Worker,
@@ -737,4 +763,16 @@ test "large navigation composes mixed intentions and preserves viewport for sele
     try std.testing.expectEqual(@as(u64, 0), snap.offset);
     try std.testing.expectEqual(@as(u64, 12), state.offset);
     try std.testing.expect(snap.len > 0);
+}
+
+test "precise scroll accumulates partial rows in both directions and clamps at the edges" {
+    const origin: Document.ScrollPosition = .{ .line = 0, .fraction = 0 };
+    const partial = origin.shift(0.75, 10);
+    try std.testing.expectEqual(@as(f32, 0.75), partial.fraction);
+    const next = partial.shift(0.5, 10);
+    try std.testing.expectEqual(@as(usize, 1), next.line);
+    try std.testing.expectEqual(@as(f32, 0.25), next.fraction);
+    try std.testing.expectEqualDeep(partial, next.shift(-0.5, 10));
+    try std.testing.expectEqualDeep(origin, next.shift(-20, 10));
+    try std.testing.expectEqualDeep(Document.ScrollPosition{ .line = 9, .fraction = 0 }, next.shift(20, 10));
 }

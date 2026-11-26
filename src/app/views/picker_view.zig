@@ -19,7 +19,7 @@
 //!   the right half, full height.
 //! - The scrollbar appears only while the pointer is over the list (Zed `auto`).
 const std = @import("std");
-const sdl = @import("sdl3");
+const ui = @import("../../platform/ui.zig");
 const Renderer = @import("../../gfx/renderer.zig").Renderer;
 const Theme = @import("../theme.zig").Theme;
 const Rect = @import("../layout.zig").Rect;
@@ -38,7 +38,7 @@ pub const Item = struct {
     history: bool = false,
 };
 
-pub const Footer = enum { none, command_palette, file_finder };
+pub const Footer = enum { none, command_palette, file_finder, recent_projects };
 
 pub const Options = struct {
     placeholder: []const u8,
@@ -50,6 +50,7 @@ pub const Options = struct {
     has_binding: bool = false,
     /// File finder: the preview pane is shown.
     preview: bool = false,
+    open_in_new_window: bool = false,
     /// Footer keybinding texts, resolved by the caller from the keymap.
     keys: FooterKeys = .{},
 };
@@ -132,7 +133,7 @@ pub fn itemAt(window: Rect, item_count: usize, scroll: usize, opts: Options, mx:
     return index;
 }
 
-pub const FooterButton = enum { change_keybinding, run, toggle_preview, actions };
+pub const FooterButton = enum { change_keybinding, run, toggle_preview, actions, primary_open, secondary_open };
 pub const FooterHit = struct { button: FooterButton, rect: Rect };
 
 /// Footer buttons right to left (Zed `justify_end`, `gap_1`), plus the file finder's
@@ -170,6 +171,16 @@ pub fn footerButtons(r: *Renderer, g: Geometry, opts: Options, out: *[4]FooterHi
             out[n] = .{ .button = .toggle_preview, .rect = .{ .x = g.footer.x + 6, .y = y, .w = pw, .h = h } };
             n += 1;
         },
+        .recent_projects => {
+            for ([_]FooterButton{ .primary_open, .secondary_open }) |button| {
+                const label = footerLabel(button, opts);
+                const w = add(r, label[0], label[1]);
+                right -= w;
+                out[n] = .{ .button = button, .rect = .{ .x = right, .y = y, .w = w, .h = h } };
+                right -= 4;
+                n += 1;
+            }
+        },
         .none => {},
     }
     return out[0..n];
@@ -180,6 +191,8 @@ fn footerLabel(b: FooterButton, opts: Options) struct { []const u8, []const u8 }
         .change_keybinding => .{ if (opts.has_binding) "Change Keybinding…" else "Add Keybinding…", opts.keys.secondary_confirm },
         .toggle_preview => .{ "Preview", opts.keys.toggle_preview },
         .actions => .{ "Actions…", opts.keys.actions },
+        .primary_open => .{ if (opts.open_in_new_window) "New Window" else "This Window", opts.keys.confirm },
+        .secondary_open => .{ if (opts.open_in_new_window) "This Window" else "New Window", opts.keys.secondary_confirm },
     };
 }
 
@@ -255,7 +268,7 @@ pub fn drawGoToLine(r: *Renderer, t: Theme, window: Rect, input: *const LineInpu
     try r.textUi(footer, x + 8, y + go_to_line_input_h + separator_h + go_to_line_footer_h / 2 + 5, t.muted);
 }
 
-fn clipOf(rect: Rect) sdl.rect.IRect {
+fn clipOf(rect: Rect) ui.IRect {
     return .{ .x = @intFromFloat(@floor(rect.x)), .y = @intFromFloat(@floor(rect.y)), .w = @intFromFloat(@max(0, @ceil(rect.w))), .h = @intFromFloat(@max(0, @ceil(rect.h))) };
 }
 

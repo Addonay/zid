@@ -47,12 +47,14 @@ fn drawAvatar(self: *App, login: []const u8, x: f32, y: f32) !void {
     try self.renderer.textXSmall(&initial, x + (16 - self.renderer.widthXSmall(&initial)) / 2, y + 12, t.text);
 }
 
-pub fn controlsInset(self: *App) f32 {
+pub const height: f32 = 34;
+pub fn controlsInset(self: *App, win: *@import("zui").Window) f32 {
+    if (win.is_fullscreen() or (!self.headless and win.window_decorations() == .server)) return 0;
     return if (self.controls.breeze) 3 * 22 + 2 * 10 + 8 else 3 * 34 + 2 * 8 + 6;
 }
-pub fn controlAt(self: *App, x: f32, y: f32) ?usize {
-    if (y < 0 or y >= 34) return null;
-    const start = self.layout.width - controlsInset(self);
+pub fn controlAt(self: *App, win: *@import("zui").Window, window_width: f32, x: f32, y: f32) ?usize {
+    if (controlsInset(self, win) == 0 or y < 0 or y >= height) return null;
+    const start = window_width - controlsInset(self, win);
     const step: f32 = if (self.controls.breeze) 32 else 42;
     const width: f32 = if (self.controls.breeze) 22 else 34;
     for (0..3) |i| {
@@ -112,8 +114,8 @@ pub fn segments(self: *App, out: *[5]Hit) []Hit {
             n += 1;
         }
     }
-    // Right group: `pr_1().gap_1()` ending left of the database toggle.
-    var right = self.layout.width - controlsInset(self) - 36 - 4;
+    // Right group: `pr_1().gap_1()` before the caption buttons.
+    var right = self.layout.width - controlsInset(self, self.window) - 4;
     if (self.settings.title_user_menu) {
         const w: f32 = if (self.account.user() != null and self.settings.title_user_picture) 24 else 22;
         right -= w;
@@ -156,7 +158,7 @@ pub fn draw(self: *App) !void {
             try self.renderer.textSmall(name, r.x + 6, 21, if (i == open) t.accent else t.text);
         }
     } else try self.renderer.icon(icons.svg("ui:menu"), 12, 9, 16, t.muted);
-    const inset = controlsInset(self);
+    const inset = controlsInset(self, self.window);
     const baseline: f32 = 21;
     var buf: [5]Hit = undefined;
     const hits = segments(self, &buf);
@@ -190,7 +192,7 @@ pub fn draw(self: *App) !void {
             },
             .sign_in => if (self.account.signingIn()) {
                 // Zed pulses the muted label between 40% and 80% opacity every 2s.
-                const phase = @as(f32, @floatFromInt(@import("sdl3").timer.getMillisecondsSinceInit() % 2000)) / 2000;
+                const phase = @as(f32, @floatFromInt(@import("../../platform/ui.zig").now(self.io) % 2000)) / 2000;
                 var color = t.muted;
                 color[3] = @intFromFloat(255 * (0.4 + 0.4 * (0.5 - 0.5 * @cos(phase * 2 * std.math.pi))));
                 try self.renderer.textSmall("Signing in…", hit.x + pad, baseline, color);
@@ -201,17 +203,23 @@ pub fn draw(self: *App) !void {
         }
     }
     self.renderer.setClip(null);
-    try self.renderer.icon(icons.svg("ui:database_zap"), title.w - inset - 28, 9, 16, t.muted);
+    try drawControls(self, self.window, title.w);
+    try self.renderer.rect(0, height - 1, title.w, 1, t.border);
+}
+
+pub fn drawControls(self: *App, win: *@import("zui").Window, window_width: f32) !void {
+    if (controlsInset(self, win) == 0) return;
+    const t = self.settings.theme;
     const breeze = self.controls.breeze;
     const diameter: f32 = if (breeze) 18 else 24;
     const margin: f32 = if (breeze) 2 else 5;
     const step: f32 = if (breeze) 32 else 42;
-    const start = title.w - inset;
-    const maximized = self.window.getFlags().maximized;
+    const start = window_width - controlsInset(self, win);
+    const maximized = win.is_maximized();
     const kinds = [_]Kind{ .minimize, if (maximized) .restore else .maximize, .close };
     for (kinds, 0..) |kind, i| {
         const x = start + @as(f32, @floatFromInt(i)) * step + margin;
-        const hovered = controlAt(self, self.mouse_x, self.mouse_y) == i;
+        const hovered = controlAt(self, win, window_width, self.mouse_x, self.mouse_y) == i;
         const pressed = hovered and self.pointer_down;
         var foreground = t.text;
         var background: [4]u8 = .{ t.text[0], t.text[1], t.text[2], if (pressed) 77 else if (hovered) 38 else 26 };
@@ -219,9 +227,8 @@ pub fn draw(self: *App) !void {
             background = if (hovered) (if (i == 2) (if (pressed) [4]u8{ 109, 34, 41, 255 } else [4]u8{ 255, 152, 162, 255 }) else t.text) else .{ 0, 0, 0, 0 };
             if (hovered) foreground = t.title_bar;
         }
-        if (!self.focused) foreground[3] = 128;
+        if (!win.is_window_active() and !self.headless) foreground[3] = 128;
         if (background[3] > 0) try circle(self, x + diameter / 2, 17, diameter / 2, background);
         try self.controls.draw(&self.renderer, kind, x + (diameter - 16) / 2, 9, 16, foreground);
     }
-    try self.renderer.rect(0, 33, title.w, 1, t.border);
 }

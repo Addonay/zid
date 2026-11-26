@@ -11,7 +11,6 @@
 //! project entry), then Zid's action registry by Zed action name. Actions Zid does not
 //! implement yet report that instead of silently doing nothing.
 const std = @import("std");
-const sdl = @import("sdl3");
 const App = @import("app.zig").App;
 const cm = @import("views/context_menu.zig");
 const commands = @import("input/commands.zig");
@@ -56,13 +55,14 @@ pub fn editor(app: *App, x: f32, y: f32) Menu {
 
 pub fn tab(app: *App, index: usize, x: f32, y: f32) Menu {
     var m: Menu = .{ .target = .{ .tab = index }, .x = x, .y = y };
-    const count = app.workspace.documents.items.len;
+    const count = app.paneTabCount();
+    const slot = app.paneSlot(index) orelse 0;
     const doc = &app.workspace.documents.items[index];
     m.action("Close", "pane::CloseActiveItem");
-    m.action("Close Others", "pane::CloseOtherItems");
+    m.actionDisabledWhen(count < 2, "Close Others", "pane::CloseOtherItems");
     m.separator();
-    m.actionDisabledWhen(index == 0, "Close Left", "pane::CloseItemsToTheLeft");
-    m.actionDisabledWhen(index + 1 >= count, "Close Right", "pane::CloseItemsToTheRight");
+    m.actionDisabledWhen(slot <= app.panePinnedCount(), "Close Left", "pane::CloseItemsToTheLeft");
+    m.actionDisabledWhen(@max(slot + 1, app.panePinnedCount()) >= count, "Close Right", "pane::CloseItemsToTheRight");
     m.separator();
     m.action("Close Clean", "pane::CloseCleanItems");
     m.action("Close All", "pane::CloseAllItems");
@@ -81,7 +81,7 @@ pub fn tab(app: *App, index: usize, x: f32, y: f32) Menu {
         m.action("Reveal in File Manager", "editor::RevealInFileManager");
     }
     m.separator();
-    m.action("Pin Tab", "pane::TogglePinTab");
+    m.action(if (app.tabPinned(index)) "Unpin Tab" else "Pin Tab", "pane::TogglePinTab");
     if (doc.path != null) {
         m.action("Reveal In Project Panel", "pane::RevealInProjectPanel");
         m.action("Open in Terminal", "editor::OpenInTerminal");
@@ -151,7 +151,6 @@ pub fn panelBlank(app: *App, x: f32, y: f32) Menu {
 pub const app_menu_names = [_][]const u8{ "Zed", "File", "Edit", "Selection", "View", "Go", "Run", "Window", "Help" };
 
 pub fn appMenu(app: *App, index: usize, x: f32, y: f32) Menu {
-    _ = app;
     var m: Menu = .{ .target = .{ .app_menu = index }, .x = x, .y = y };
     switch (index) {
         0 => {
@@ -251,8 +250,8 @@ pub fn appMenu(app: *App, index: usize, x: f32, y: f32) Menu {
             m.action("Diagnostics", "diagnostics::Deploy");
         },
         5 => {
-            m.action("Back", "pane::GoBack");
-            m.action("Forward", "pane::GoForward");
+            m.entry(.{ .label = "Back", .action = "pane::GoBack", .disabled = !app.workspace.canNavigate(true) });
+            m.entry(.{ .label = "Forward", .action = "pane::GoForward", .disabled = !app.workspace.canNavigate(false) });
             m.separator();
             m.action("Command Palette...", "command_palette::Toggle");
             m.separator();
@@ -289,6 +288,9 @@ pub fn appMenu(app: *App, index: usize, x: f32, y: f32) Menu {
         7 => {
             m.action("Minimize", "zed::Minimize");
             m.action("Zoom", "zed::Zoom");
+            m.separator();
+            m.action("Next Window", "workspace::ActivateNextWindow");
+            m.action("Previous Window", "workspace::ActivatePreviousWindow");
         },
         else => {
             m.action("View Release Notes Locally", "auto_update::ViewReleaseNotesLocally");
@@ -364,14 +366,10 @@ fn relative(app: *App, absolute: []const u8) []const u8 {
     return absolute;
 }
 fn copyText(app: *App, text: []const u8) !void {
-    const z = try app.gpa.dupeSentinel(u8, text, 0);
-    defer app.gpa.free(z);
-    try sdl.clipboard.setText(z);
+    try app.writeClipboard(text);
 }
 fn openUrl(app: *App, url: []const u8) void {
-    const z = app.gpa.dupeSentinel(u8, url, 0) catch return;
-    defer app.gpa.free(z);
-    sdl.openURL(z) catch |err| app.notice("Open {s}: {s}", .{ url, @errorName(err) });
+    app.window.app.open_url(url);
 }
 /// file:// URL with percent-encoding for anything outside the unreserved set.
 fn openPath(app: *App, path: []const u8) void {
@@ -418,8 +416,8 @@ pub fn run(app: *App, target: cm.Target, e: cm.Entry) !void {
     if (eql(u8, a, "client::SignIn")) return app.account.signIn(app);
     if (eql(u8, a, "client::SignOut")) return app.account.signOut(app);
     if (eql(u8, a, "zed::OpenAccount")) return openUrl(app, "https://zed.dev/account");
-    if (eql(u8, a, "zed::Minimize")) return app.window.minimize();
-    if (eql(u8, a, "zed::Zoom")) return if (app.window.getFlags().maximized) app.window.restore() else app.window.maximize();
+    if (eql(u8, a, "zed::Minimize")) return app.window.minimize_window();
+    if (eql(u8, a, "zed::Zoom")) return app.window.zoom_window();
     if (eql(u8, a, "workspace::CopyPath") or eql(u8, a, "workspace::CopyRelativePath") or eql(u8, a, "editor::RevealInFileManager")) {
         const doc = app.workspace.currentOrNull() orelse return;
         const path = doc.path orelse return;
@@ -431,15 +429,28 @@ pub fn run(app: *App, target: cm.Target, e: cm.Entry) !void {
 }
 
 fn runTab(app: *App, index: usize, e: cm.Entry) !bool {
-    const a = e.action;
-    if (eql(u8, a, "pane::CloseActiveItem")) try wa.closeItem(app, index) else if (eql(u8, a, "pane::CloseOtherItems")) try wa.closeTabs(app, .others, index) else if (eql(u8, a, "pane::CloseItemsToTheLeft")) try wa.closeTabs(app, .left, index) else if (eql(u8, a, "pane::CloseItemsToTheRight")) try wa.closeTabs(app, .right, index) else if (eql(u8, a, "pane::CloseCleanItems")) try wa.closeTabs(app, .clean, index) else if (eql(u8, a, "pane::CloseAllItems")) try wa.closeTabs(app, .all, index) else if (eql(u8, a, "pane::RevealInProjectPanel")) {
-        app.workspace.active = index;
+    const command = std.meta.stringToEnum(commands.Command, e.action);
+    if (eql(u8, e.action, "pane::RevealInProjectPanel")) {
+        try app.selectPaneTab(index);
         app.panel_open = true;
         try app.revealProjectEntry();
         app.panel_focus = true;
+        return true;
+    }
+    if (command) |c| switch (c) {
+        .@"pane::TogglePinTab" => app.togglePinTab(index),
+        .@"pane::CloseActiveItem" => try wa.closeItem(app, index),
+        .@"pane::CloseOtherItems" => try wa.closeTabs(app, .others, index, false),
+        .@"pane::CloseItemsToTheLeft" => try wa.closeTabs(app, .left, index, false),
+        .@"pane::CloseItemsToTheRight" => try wa.closeTabs(app, .right, index, false),
+        .@"pane::CloseCleanItems" => try wa.closeTabs(app, .clean, index, false),
+        .@"pane::CloseAllItems" => try wa.closeTabs(app, .all, index, false),
+        else => {
+            try app.selectPaneTab(index);
+            return false;
+        },
     } else {
-        // Path actions act on the right-clicked tab: make it active first, as Zed does.
-        app.workspace.active = index;
+        try app.selectPaneTab(index);
         return false;
     }
     return true;

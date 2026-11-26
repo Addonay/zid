@@ -1,6 +1,6 @@
 //! One responsibility per view/controller; application owns retained state.
 const std = @import("std");
-const sdl = @import("sdl3");
+const ui = @import("../../platform/ui.zig");
 const zid = @import("zid");
 const App = @import("../app.zig").App;
 const config = @import("../config.zig");
@@ -17,25 +17,28 @@ pub fn drawEditor(self: *App) !void {
     const lang = syntax.Language.fromPath(doc.path orelse "");
     // Checked before the markers are bumped: reparses when they are stale.
     const ts_layer = self.treeSitterLayer(doc, lang);
-    if (self.syntax_doc != self.workspace.active or self.syntax_revision != doc.revision) {
-        self.checkpoints.clearRetainingCapacity();
-        try self.checkpoints.append(self.gpa, 0);
-        self.syntax_doc = self.workspace.active;
-        self.syntax_revision = doc.revision;
+    const presentation = self.panePresentation();
+    if (presentation.syntax_document != doc.instance_id or presentation.syntax_revision != doc.revision) {
+        presentation.checkpoints.clearRetainingCapacity();
+        try presentation.checkpoints.append(self.gpa, 0);
+        presentation.syntax_document = doc.instance_id;
+        presentation.syntax_revision = doc.revision;
     }
     self.clip(e);
     defer self.renderer.setClip(null);
     var spans: [2048]syntax.Span = undefined;
-    const checkpoint = @min(doc.scroll_line / 64, self.checkpoints.items.len - 1);
-    var state = self.checkpoints.items[checkpoint];
-    var row = checkpoint * 64;
+    const page_lines = self.pageLines();
+    const indexed_highlighting = ts_layer != null or lang == .plain;
+    const checkpoint = if (indexed_highlighting) 0 else @min(doc.scroll_line / 64, presentation.checkpoints.items.len - 1);
+    var state = presentation.checkpoints.items[checkpoint];
+    var row = if (indexed_highlighting) doc.scroll_line else checkpoint * 64;
     const selected = doc.selection();
     const cursor_row = doc.lineOf(doc.cursor);
     const diagnostics = self.currentDiagnostics();
     const cursor_indent = leadingColumns(self.lineBytes(doc, cursor_row), self.settings.tab_size);
     // Zed highlights the guide of the block that contains the cursor: the guide one indent level left of it.
     const active_guide_column: ?usize = if (cursor_indent >= self.settings.tab_size) ((cursor_indent / self.settings.tab_size) - 1) * self.settings.tab_size else null;
-    while (row < doc.lineCount() and row < doc.scroll_line + self.pageLines() + 1) : (row += 1) {
+    while (row < doc.lineCount() and row < doc.scroll_line + page_lines + 1) : (row += 1) {
         const bytes = self.lineBytes(doc, row);
         var sink = syntax.Sink.init(&spans);
         if (ts_layer) |layer| {
@@ -44,9 +47,9 @@ pub fn drawEditor(self: *App) !void {
         } else {
             state = syntax.lexLine(lang, state, bytes, &sink);
         }
-        if ((row + 1) % 64 == 0 and (row + 1) / 64 == self.checkpoints.items.len) try self.checkpoints.append(self.gpa, state);
+        if (!indexed_highlighting and (row + 1) % 64 == 0 and (row + 1) / 64 == presentation.checkpoints.items.len) try presentation.checkpoints.append(self.gpa, state);
         if (row < doc.scroll_line) continue;
-        const y = e.y + 8 + @as(f32, @floatFromInt(row - doc.scroll_line)) * line_height;
+        const y = e.y + 8 + (@as(f32, @floatFromInt(row - doc.scroll_line)) - doc.scroll_fraction) * line_height;
         const baseline = y + @as(f32, @floatFromInt(self.settings.font_size));
         if (row == cursor_row) try self.renderer.rect(e.x, y, e.w, line_height, t.active_line);
         var number: [24]u8 = undefined;
@@ -81,11 +84,12 @@ pub fn drawEditor(self: *App) !void {
         if (from < bytes.len) try self.drawRun(bytes, from, bytes.len, x, baseline, t.editor_foreground, e, false);
         self.clip(e);
     }
-    if (doc.lineCount() > self.pageLines()) {
+    if (doc.lineCount() > page_lines and e.h > 0) {
         const total: f32 = @floatFromInt(doc.lineCount());
-        const h = @max(20, e.h * @as(f32, @floatFromInt(self.pageLines())) / total);
-        const y = e.y + (e.h - h) * @as(f32, @floatFromInt(doc.scroll_line)) / @max(1, total - 1);
-        try self.renderer.rect(e.x + e.w - 8, y, 5, h, t.selected);
+        const h = @min(e.h, @max(25, e.h * @as(f32, @floatFromInt(page_lines)) / total));
+        const scroll = @as(f32, @floatFromInt(doc.scroll_line)) + doc.scroll_fraction;
+        const y = e.y + (e.h - h) * scroll / @max(1, total - 1);
+        try self.renderer.roundRect(e.x + e.w - 8, y, 5, h, 2, t.scrollbar_thumb);
     }
 }
 /// Zed draws one 1px guide per indent level, starting at the text origin, and highlights
@@ -219,12 +223,17 @@ pub fn drawRun(self: *App, bytes: []const u8, start: usize, end: usize, x: f32, 
     }
     var last = @min(end, first + @as(usize, @intFromFloat(e.w)) * 4 + 128);
     while (last < end and last > first and bytes[last] & 0xc0 == 0x80) last -= 1;
-    const run_x = x + self.textWidth(bytes[0..first]);
+    const run_x = if (first == start) at else x + self.textWidth(bytes[0..first]);
+    const run = bytes[first..last];
+    if (std.mem.indexOfScalar(u8, run, '\t') == null) {
+        if (italic) return self.renderer.textItalic(run, run_x, baseline, color);
+        return self.renderer.text(run, run_x, baseline, color);
+    }
     var column: usize = 0;
     for (bytes[0..first]) |b| {
         if (b == '\t') column += self.settings.tab_size - column % self.settings.tab_size else if (b & 0xc0 != 0x80) column += 1;
     }
-    if (italic) try self.renderer.textItalic(self.expandAt(bytes[first..last], column), run_x, baseline, color) else try self.renderer.text(self.expandAt(bytes[first..last], column), run_x, baseline, color);
+    if (italic) try self.renderer.textItalic(self.expandAt(run, column), run_x, baseline, color) else try self.renderer.text(self.expandAt(run, column), run_x, baseline, color);
 }
 
 pub fn drawCaret(self: *App) !void {
@@ -237,7 +246,7 @@ pub fn drawCaret(self: *App) !void {
     const e = try self.editorRect();
     const bytes = self.lineBytes(doc, row);
     const offset = @min(bytes.len, doc.cursor - doc.lineStart(row));
-    const y = e.y + 8 + @as(f32, @floatFromInt(row - doc.scroll_line)) * @as(f32, @floatFromInt(self.settings.line_height));
+    const y = e.y + 8 + (@as(f32, @floatFromInt(row - doc.scroll_line)) - doc.scroll_fraction) * @as(f32, @floatFromInt(self.settings.line_height));
     self.clip(.{ .x = e.x + 60, .y = e.y, .w = @max(0, e.w - 60), .h = e.h });
     defer self.renderer.setClip(null);
     try self.renderer.rect(e.x + 64 - doc.scroll_x + self.textWidth(bytes[0..offset]), y, 2, @floatFromInt(self.settings.line_height), self.settings.theme.accent);

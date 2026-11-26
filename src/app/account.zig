@@ -15,7 +15,6 @@
 //! startup, as Zed does from the keychain. The flow runs on a worker thread; the UI
 //! reads `status` (atomic) and the fields it publishes.
 const std = @import("std");
-const sdl = @import("sdl3");
 const zid = @import("zid");
 const App = @import("app.zig").App;
 const log = std.log.scoped(.account);
@@ -92,9 +91,7 @@ pub const Account = struct {
     /// UI thread: open the sign-in page and report failures. Call once per frame.
     pub fn poll(self: *Account, app: *App) void {
         if (self.sink.open_url.swap(false, .acq_rel)) {
-            const url = app.gpa.dupeSentinel(u8, self.sink.url[0..self.sink.url_len], 0) catch return;
-            defer app.gpa.free(url);
-            sdl.openURL(url) catch |err| app.notice("Open browser: {s}", .{@errorName(err)});
+            app.window.app.open_url(self.sink.url[0..self.sink.url_len]);
         }
         if (self.avatar_ready.swap(false, .acq_rel)) if (self.avatar_pixels) |pixels| {
             if (self.avatar_texture) |id| app.renderer.destroyImage(id);
@@ -173,7 +170,6 @@ fn fetchUser(self: *Account, arena: std.mem.Allocator, gpa: std.mem.Allocator, i
     self.avatar_len = 0;
     if (u.get("avatar_url")) |v| if (v == .string) copyInto(&self.avatar, &self.avatar_len, v.string);
 }
-
 
 const avatar_px = 64;
 /// Downloads the GitHub avatar (`s=` asks GitHub for a 64px image), decodes it with the

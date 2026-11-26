@@ -2,14 +2,15 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const llvm = b.option(bool, "llvm", "Enable llvm") orelse false;
+    
     const zafi = b.dependency("zafi", .{ .target = target, .optimize = optimize });
-    const sdl = b.dependency("sdl3", .{ .target = target, .optimize = optimize });
-    patchSdl(b, sdl);
+    const zui = b.dependency("zui", .{ .target = target, .optimize = optimize });
     const core = b.addModule("zid", .{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = optimize });
     core.addImport("tree_sitter", treeSitterModule(b, target, optimize));
     const app = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = optimize, .link_libc = true, .strip = (optimize == .debug) });
     app.addImport("zid", core);
-    app.addImport("sdl3", sdl.module("sdl3"));
+    app.addImport("zui", zui.module("zui"));
     app.addImport("zafi", zafi.module("zafi"));
     app.addAnonymousImport("assets", .{ .root_source_file = b.path("assets/fonts.zig") });
     app.addAnonymousImport("icons", .{ .root_source_file = b.path("assets/icons.zig") });
@@ -28,10 +29,10 @@ pub fn build(b: *std.Build) void {
         .debug => "zid",
         .fast => "zid-fast",
         .safe => "zid-safe",
-        .small => "zid-small"
+        .small => "zid-small",
     };
 
-    const exe = b.addExecutable(.{ .name = name, .root_module = app });
+    const exe = b.addExecutable(.{ .name = name, .root_module = app, .use_llvm = llvm });
     b.installArtifact(exe);
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
@@ -53,7 +54,7 @@ pub fn build(b: *std.Build) void {
     ui_tests.addAnonymousImport("icon_theme_assets", .{ .root_source_file = b.path("assets/icon_themes/catppuccin_latte.zig") });
     const smoke = b.addRunArtifact(exe);
     smoke.addArg("--check");
-    b.step("smoke", "Headless SDL3, FreeType, HarfBuzz and Zafi integration check").dependOn(&smoke.step);
+    b.step("smoke", "Headless Zui, FreeType, HarfBuzz and Zafi integration check").dependOn(&smoke.step);
 }
 
 /// Resolve a pinned dependency's extracted path without running its build.zig.
@@ -117,14 +118,14 @@ fn treeSitterModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
         queries: []const Query = &.{}, // embedded query files relative to `dir`
     };
     const grammars = [_]Grammar{
-        .{ .dep = "ts_zig", .sources = &.{"src/parser.c"}, .queries = &.{ .{ .name = "zig", .file = "queries/highlights.scm" } } },
-        .{ .dep = "ts_c", .sources = &.{"src/parser.c"}, .queries = &.{ .{ .name = "c", .file = "queries/highlights.scm" } } },
-        .{ .dep = "ts_cpp", .sources = &.{ "src/parser.c", "src/scanner.c" }, .queries = &.{ .{ .name = "cpp", .file = "queries/highlights.scm" } } },
-        .{ .dep = "ts_python", .sources = &.{ "src/parser.c", "src/scanner.c" }, .queries = &.{ .{ .name = "python", .file = "queries/highlights.scm" } } },
+        .{ .dep = "ts_zig", .sources = &.{"src/parser.c"}, .queries = &.{.{ .name = "zig", .file = "queries/highlights.scm" }} },
+        .{ .dep = "ts_c", .sources = &.{"src/parser.c"}, .queries = &.{.{ .name = "c", .file = "queries/highlights.scm" }} },
+        .{ .dep = "ts_cpp", .sources = &.{ "src/parser.c", "src/scanner.c" }, .queries = &.{.{ .name = "cpp", .file = "queries/highlights.scm" }} },
+        .{ .dep = "ts_python", .sources = &.{ "src/parser.c", "src/scanner.c" }, .queries = &.{.{ .name = "python", .file = "queries/highlights.scm" }} },
         // tree-sitter-sql ships no generated parser.c; sql keeps the hand lexer.
-        .{ .dep = "ts_json", .sources = &.{"src/parser.c"}, .queries = &.{ .{ .name = "json", .file = "queries/highlights.scm" } } },
-        .{ .dep = "ts_markdown", .dir = "tree-sitter-markdown", .sources = &.{ "src/parser.c", "src/scanner.c" }, .queries = &.{ .{ .name = "markdown", .file = "queries/highlights.scm" } } },
-        .{ .dep = "ts_markdown", .dir = "tree-sitter-markdown-inline", .sources = &.{ "src/parser.c", "src/scanner.c" }, .queries = &.{ .{ .name = "markdown_inline", .file = "queries/highlights.scm" } } },
+        .{ .dep = "ts_json", .sources = &.{"src/parser.c"}, .queries = &.{.{ .name = "json", .file = "queries/highlights.scm" }} },
+        .{ .dep = "ts_markdown", .dir = "tree-sitter-markdown", .sources = &.{ "src/parser.c", "src/scanner.c" }, .queries = &.{.{ .name = "markdown", .file = "queries/highlights.scm" }} },
+        .{ .dep = "ts_markdown", .dir = "tree-sitter-markdown-inline", .sources = &.{ "src/parser.c", "src/scanner.c" }, .queries = &.{.{ .name = "markdown_inline", .file = "queries/highlights.scm" }} },
     };
 
     var generated = std.ArrayList(u8).empty;
@@ -165,37 +166,4 @@ fn treeSitterModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     const queries_file = b.addWriteFiles().add("ts_queries.zig", generated.items);
     ts.addAnonymousImport("ts_queries", .{ .root_source_file = queries_file });
     return ts;
-}
-
-/// Apply the transparency fix to SDL's dependency-built C sources without
-/// modifying the package cache or the typed zig-sdl3 bindings.
-fn patchSdl(b: *std.Build, sdl3: *std.Build.Dependency) void {
-    var found: ?*std.Build.Step.Compile = null;
-    for (sdl3.builder.install_tls.step.dependencies.items) |dep| {
-        const install = dep.cast(std.Build.Step.InstallArtifact) orelse continue;
-        if (std.mem.eql(u8, install.artifact.name, "SDL3")) found = install.artifact;
-    }
-    const lib = found orelse std.process.fatal("patchSdl: no dependency-built SDL3 artifact", .{});
-    var sdl_root: ?std.Build.LazyPath = null;
-    for (lib.root_module.link_objects.items) |obj| switch (obj) {
-        .c_source_files => |csf| if (std.mem.eql(u8, csf.files[0], "src/SDL.c")) {
-            sdl_root = csf.root;
-        },
-        else => {},
-    };
-    const root = sdl_root orelse std.process.fatal("patchSdl: SDL's C sources were not found", .{});
-    const patched = b.dependency("patch", .{
-        .source = root,
-        .patches = &[_]std.Build.LazyPath{b.path("patch/sdl-gpu-vulkan-transparent.patch")},
-    }).namedLazyPath("patched");
-    const owner = root.src_path.owner;
-    for (lib.root_module.link_objects.items) |*obj| switch (obj.*) {
-        .c_source_files => |csf| if (csf.root == .src_path and csf.root.src_path.owner == owner) {
-            csf.root = patched.path(b, csf.root.src_path.sub_path);
-        },
-        .c_source_file => |csf| if (csf.file == .src_path and csf.file.src_path.owner == owner) {
-            csf.file = patched.path(b, csf.file.src_path.sub_path);
-        },
-        else => {},
-    };
 }

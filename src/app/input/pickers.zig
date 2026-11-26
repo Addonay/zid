@@ -42,6 +42,7 @@ pub const Entry = struct {
 
 pub const Picker = struct {
     kind: Kind,
+    open_in_new_window: bool = false,
     input: LineInput = .{},
     selected: usize = 0,
     scroll: usize = 0,
@@ -56,6 +57,7 @@ pub const Picker = struct {
 };
 
 pub const GoToLine = struct {
+    origin: zid.Workspace.NavigationPosition,
     input: LineInput = .{},
     /// Selection and scroll to restore on cancel (Zed previews the target while typing).
     restore_cursor: usize = 0,
@@ -101,7 +103,7 @@ pub fn candidateCount(app: *App, kind: Kind) usize {
         .file_finder => app.workspace.files.items.len,
         .command_palette => commands.all().len,
         .recent_projects => app.recentCount(),
-        .tab_switcher => app.workspace.documents.items.len,
+        .tab_switcher => app.paneTabCount(),
     };
 }
 
@@ -122,8 +124,8 @@ pub fn tabName(app: *App, doc_index: usize) []const u8 {
 
 /// Tab switcher order: most recently used first (Zed lists the active tab, then previous ones).
 pub fn tabOrder(app: *App, index: usize) usize {
-    const count = app.workspace.documents.items.len;
-    return (app.workspace.active + index) % count;
+    const count = app.paneTabCount();
+    return app.paneTabIndex((app.paneActiveSlot() + index) % count) orelse app.workspace.active;
 }
 
 /// Recomputes entries from the query.

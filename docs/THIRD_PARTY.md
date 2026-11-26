@@ -1,18 +1,12 @@
 # Third-party provenance
 
-- **zig-sdl3**: `7Games/zig-sdl3`, commit
-  `f0500f824ff2768a3cc0ece2918df56576dde11c`, URL/hash-pinned Zig package.
-  Application SDL calls use its typed API; no raw C SDL namespace is used.
-- **Zafi**: `Addonay/zafi`, commit `9062288c3c8cabfdf505a3d450dd56e4a2b66098`,
-  URL/hash-pinned Zig package, never vendored. `zig-pkg/` is disposable.
-- **SDL 3.4.18**: built statically from zig-sdl3's pinned transitive dependency.
-  `patch/sdl-gpu-vulkan-transparent.patch` is the Vulkan transparency exception
-  used by the user's chatƺpt reference project. The build applies it to a generated
-  source copy through the pinned `zig-patch` dependency; upstream package files are
-  not changed. See `build.zig` for the compile-source redirection.
-- **FreeType and HarfBuzz**: system libraries; their C bridge in
-  `src/platform/font.c` performs font opening, shaping and glyph rasterization.
-  It makes no SDL calls. Zig owns SDL textures/GPU resources and drawing.
+- **Zui**: `Addonay/zui`, v0.4.0, commit `6350f0c2f4139903885f2b18dd3e89c32cda629e`,
+  URL/hash-pinned Zig package. Owns native platform services and scene rendering.
+- **Zafi**: `Addonay/zafi`, v0.4.2, commit `4ea7e55534f89cb546465098f69496a6dd752729`,
+  URL/hash-pinned Zig package shared with Zui. `zig-pkg/` is disposable.
+- **FreeType and HarfBuzz**: Zid uses their system development headers and
+  library interfaces. The C bridge in `src/platform/font.c` owns font opening,
+  shaping, and glyph rasterization for the retained views.
 - **NanoSVG**: `src/gfx/c/nanosvg.h` and `nanosvgrast.h`, taken from the provided
   chatƺpt renderer's copies. Each header retains its upstream license notice.
   `font.c` also exposes the small SVG alpha-mask rasterization bridge.

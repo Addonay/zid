@@ -1,7 +1,20 @@
 const std = @import("std");
 pub const theme_module = @import("theme.zig");
 pub const Theme = theme_module.Theme;
+pub const RestoreOnStartup = enum { last_session, last_workspace, empty_tab, launchpad };
+
+pub fn configDir(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) ![]u8 {
+    const home = env.get("HOME") orelse ".";
+    if (env.get("XDG_CONFIG_HOME")) |path| return std.fs.path.join(gpa, &.{ path, "zid" });
+    return std.fs.path.join(gpa, &.{ home, ".config", "zid" });
+}
+
 pub const Settings = struct {
+    drop_target_size: f32 = 0.2,
+    restore_on_startup: RestoreOnStartup = .last_session,
+    restore_on_file_reopen: bool = true,
+    activate_on_close: @import("zid").Workspace.ActivateOnClose = .history,
+    restore_unsaved_buffers: bool = true,
     font_size: u32 = 15,
     base_keymap: @import("keymap_assets").BaseKeymap = .Zed,
     vim_mode: bool = false,
@@ -31,10 +44,13 @@ pub const Settings = struct {
     tab_nav_buttons: bool = true,
     tab_file_icons: bool = false,
     tab_bar_buttons: bool = true,
+    tab_pinned_separate_row: bool = false,
     title_project: bool = true,
     title_worktree: bool = true,
     /// Zed `use_system_path_prompts`: native open/save dialogs (default true).
     system_path_prompts: bool = true,
+    open_projects_in_new_window: bool = false,
+    window_decorations: enum { client, server } = .client,
     title_sign_in: bool = true,
     title_user_menu: bool = true,
     title_user_picture: bool = true,
@@ -61,8 +77,8 @@ pub fn themeAppearance(mode: ThemeMode, system: Appearance) Appearance {
         .system => system,
     };
 }
-/// Desktop light/dark preference. The app sets it from SDL at startup and on
-/// `system_theme_changed`; config stays SDL-free. Dark is Zed's fallback appearance.
+/// Desktop light/dark preference. The app sets it from the window at startup and on
+/// `system_theme_changed`; config remains independent of the window backend. Dark is Zed's fallback appearance.
 pub var system_appearance: Appearance = .dark;
 pub fn systemAppearance() Appearance {
     return system_appearance;
@@ -200,6 +216,27 @@ pub fn settingsFromDocument(gpa: std.mem.Allocator, document: *const @import("se
 
 fn decodeSettings(gpa: std.mem.Allocator, document: *const @import("settings_document.zig").Document) !Settings {
     var result: Settings = .{};
+    if (document.get(&.{"drop_target_size"})) |value| {
+        const size = try numeric(value);
+        if (!std.math.isFinite(size)) return error.InvalidSettings;
+        result.drop_target_size = @floatCast(std.math.clamp(size, 0, 0.5));
+    }
+    if (document.get(&.{"restore_on_startup"})) |value| {
+        if (value != .string) return error.InvalidSettings;
+        result.restore_on_startup = if (std.mem.eql(u8, value.string, "none")) .empty_tab else std.meta.stringToEnum(RestoreOnStartup, value.string) orelse return error.InvalidSettings;
+    }
+    if (document.get(&.{ "tabs", "activate_on_close" })) |value| {
+        if (value != .string) return error.InvalidSettings;
+        result.activate_on_close = std.meta.stringToEnum(@TypeOf(result.activate_on_close), value.string) orelse return error.InvalidSettings;
+    }
+    if (document.get(&.{"default_open_behavior"})) |value| {
+        if (value != .string) return error.InvalidSettings;
+        result.open_projects_in_new_window = std.mem.eql(u8, value.string, "new_window");
+    }
+    if (document.get(&.{"window_decorations"})) |value| {
+        if (value != .string) return error.InvalidSettings;
+        result.window_decorations = std.meta.stringToEnum(@TypeOf(result.window_decorations), value.string) orelse return error.InvalidSettings;
+    }
     if (document.get(&.{"base_keymap"})) |v| {
         if (v != .string) return error.InvalidSettings;
         result.base_keymap = std.meta.stringToEnum(@import("keymap_assets").BaseKeymap, v.string) orelse return error.InvalidSettings;
@@ -259,9 +296,12 @@ fn decodeSettings(gpa: std.mem.Allocator, document: *const @import("settings_doc
         .{ "tab_nav_buttons", &.{ "tab_bar", "show_nav_history_buttons" } },
         .{ "tab_file_icons", &.{ "tabs", "file_icons" } },
         .{ "tab_bar_buttons", &.{ "tab_bar", "show_tab_bar_buttons" } },
+        .{ "tab_pinned_separate_row", &.{ "tab_bar", "show_pinned_tabs_in_separate_row" } },
         .{ "title_project", &.{ "title_bar", "show_project_items" } },
         .{ "title_worktree", &.{ "title_bar", "show_worktree_name" } },
         .{ "system_path_prompts", &.{"use_system_path_prompts"} },
+        .{ "restore_on_file_reopen", &.{"restore_on_file_reopen"} },
+        .{ "restore_unsaved_buffers", &.{ "session", "restore_unsaved_buffers" } },
         .{ "title_sign_in", &.{ "title_bar", "show_sign_in" } },
         .{ "title_user_menu", &.{ "title_bar", "show_user_menu" } },
         .{ "title_user_picture", &.{ "title_bar", "show_user_picture" } },
@@ -338,6 +378,7 @@ pub fn saveSettings(gpa: std.mem.Allocator, io: std.Io, root: []const u8, s: Set
     const height = try std.fmt.bufPrint(&height_buffer, "{{\"custom\":{d}}}", .{@as(f64, @floatFromInt(s.line_height)) / @as(f64, @floatFromInt(s.font_size))});
     if (previous.line_height != s.line_height or previous.font_size != s.font_size or document.get(&.{"line_height"}) != null) try document.setJson(&.{"buffer_line_height"}, height);
     if (previous.tab_size != s.tab_size) try document.set(&.{"tab_size"}, .{ .integer = s.tab_size });
+    if (previous.tab_pinned_separate_row != s.tab_pinned_separate_row) try document.set(&.{ "tab_bar", "show_pinned_tabs_in_separate_row" }, .{ .bool = s.tab_pinned_separate_row });
     if (previous.cursor_blink != s.cursor_blink) try document.set(&.{"cursor_blink"}, .{ .bool = s.cursor_blink });
     if (previous.panel_width != s.panel_width or document.get(&.{"panel_width"}) != null) try document.set(&.{ "project_panel", "default_width" }, .{ .integer = s.panel_width });
     if (previous.auto_fold_dirs != s.auto_fold_dirs or document.get(&.{"auto_fold_dirs"}) != null) try document.set(&.{ "project_panel", "auto_fold_dirs" }, .{ .bool = s.auto_fold_dirs });
@@ -365,6 +406,7 @@ test "upstream default snapshot decodes and empty user settings use shell defaul
     try std.testing.expectEqual(@as(u32, 240), s.panel_width);
     try std.testing.expect(!s.status_line_endings);
     try std.testing.expect(!s.status_encoding);
+    try std.testing.expect(!s.tab_pinned_separate_row);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [4096]u8 = undefined;
@@ -372,6 +414,7 @@ test "upstream default snapshot decodes and empty user settings use shell defaul
     const empty = try loadSettings(std.testing.allocator, std.testing.io, root);
     try std.testing.expectEqual(s.font_size, empty.font_size);
     try std.testing.expectEqual(s.panel_folder_indicator, empty.panel_folder_indicator);
+    try std.testing.expectEqual(s.tab_pinned_separate_row, empty.tab_pinned_separate_row);
 }
 
 test "editing one setting preserves unsupported values and theme selection mode" {
@@ -404,6 +447,7 @@ test "settings save and reload preserves values" {
         .line_height = 28,
         .panel_width = 280,
         .tab_size = 2,
+        .tab_pinned_separate_row = true,
         .cursor_blink = false,
         .auto_fold_dirs = true,
         .show_indent_guides = false,
@@ -415,6 +459,7 @@ test "settings save and reload preserves values" {
     try std.testing.expectEqual(original.line_height, loaded.line_height);
     try std.testing.expectEqual(original.panel_width, loaded.panel_width);
     try std.testing.expectEqual(original.tab_size, loaded.tab_size);
+    try std.testing.expect(loaded.tab_pinned_separate_row);
     try std.testing.expectEqual(original.cursor_blink, loaded.cursor_blink);
     try std.testing.expectEqual(original.auto_fold_dirs, loaded.auto_fold_dirs);
     try std.testing.expectEqual(original.show_indent_guides, loaded.show_indent_guides);

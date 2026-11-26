@@ -3,12 +3,9 @@
 //! project panel's remove flow.
 //!
 //! Path pickers follow `use_system_path_prompts` (default true): the desktop's own
-//! dialog through SDL3 (the XDG file-chooser portal on Linux, as Zed uses), otherwise
-//! Zid's in-window path dialog. SDL may call back on another thread, so the result is
-//! copied into `PathPrompt` and published with an atomic flag that `poll` reads on the
-//! UI thread.
+//! dialog through Zui (the XDG file-chooser portal on Linux), or Zid's in-window path dialog.
 const std = @import("std");
-const sdl = @import("sdl3");
+const ui = @import("../platform/ui.zig");
 const zid = @import("zid");
 const App = @import("app.zig").App;
 const prompt = @import("views/prompt.zig");
@@ -18,6 +15,7 @@ pub const PathPrompt = struct {
     /// 0 idle, 1 waiting for the dialog, 2 result ready.
     status: std.atomic.Value(u8) = .init(0),
     purpose: Purpose = .open_files,
+    unavailable: bool = false,
     /// NUL-separated chosen paths.
     result: [16 * 1024]u8 = undefined,
     result_len: usize = 0,
@@ -25,61 +23,79 @@ pub const PathPrompt = struct {
     doc_instance: u64 = 0,
     close_after: bool = false,
     quit_after: bool = false,
-    location: [std.fs.max_path_bytes + 1]u8 = undefined,
 };
 
-fn callback(state: ?*PathPrompt, files: ?[]const [*:0]const u8, _: ?usize, err: bool) void {
-    const s = state orelse return;
+fn finish(s: *PathPrompt, list: []const []const u8) void {
     s.result_len = 0;
-    if (!err) if (files) |list| for (list) |item| {
-        const path = std.mem.span(item);
+    for (list) |path| {
         if (s.result_len + path.len + 1 > s.result.len) break;
         @memcpy(s.result[s.result_len..][0..path.len], path);
         s.result[s.result_len + path.len] = 0;
         s.result_len += path.len + 1;
-    };
+    }
     s.status.store(2, .release);
 }
 
-fn location(app: *App, s: *PathPrompt, name: ?[]const u8) [:0]const u8 {
-    const text = if (name) |n|
-        std.fmt.bufPrintSentinel(&s.location, "{s}/{s}", .{ app.workspace.root, n }, 0) catch return "."
-    else
-        std.fmt.bufPrintSentinel(&s.location, "{s}/", .{app.workspace.root}, 0) catch return ".";
-    return text;
+fn openResult(s: *PathPrompt, paths: anyerror!?[]const []const u8, _: *ui.zui.App) void {
+    finish(s, (paths catch blk: {
+        s.unavailable = true;
+        break :blk null;
+    }) orelse &.{});
+}
+
+fn saveResult(s: *PathPrompt, path: anyerror!?[]const u8, _: *ui.zui.App) void {
+    if ((path catch blk: {
+        s.unavailable = true;
+        break :blk null;
+    })) |p| finish(s, &.{p}) else finish(s, &.{});
 }
 
 /// `workspace::OpenFiles`.
 pub fn openFiles(app: *App) !void {
     if (!app.settings.system_path_prompts) return app.pathDialog(.open);
     const s = &app.path_prompt;
-    if (s.status.load(.acquire) == 1) return;
+    if (s.status.load(.acquire) != 0) return;
     s.* = .{ .purpose = .open_files };
     s.status.store(1, .release);
-    sdl.dialog.showOpenFile(PathPrompt, callback, s, app.window, null, location(app, s, null), true);
+    app.window.app.prompt_for_paths(.{ .multiple = true }, s, openResult);
 }
 /// `workspace::Open` ("Open Folder..." on Linux).
 pub fn openFolder(app: *App) !void {
     if (!app.settings.system_path_prompts) return app.pathDialog(.open);
     const s = &app.path_prompt;
-    if (s.status.load(.acquire) == 1) return;
+    if (s.status.load(.acquire) != 0) return;
     s.* = .{ .purpose = .open_folder };
     s.status.store(1, .release);
-    sdl.dialog.showOpenFolder(PathPrompt, callback, s, app.window, location(app, s, null), false);
+    app.window.app.prompt_for_paths(.{ .files = false, .directories = true }, s, openResult);
 }
 /// `workspace::SaveAs` for the active document; optionally close it (or quit) after.
 pub fn saveAs(app: *App, close_after: bool, quit_after: bool) !void {
     const doc = app.workspace.currentOrNull() orelse return;
-    if (!app.settings.system_path_prompts) {
-        app.close_after_save = close_after;
-        return app.pathDialog(.save);
-    }
+    if (!app.settings.system_path_prompts) return inWindowSave(app, close_after, quit_after);
     const s = &app.path_prompt;
-    if (s.status.load(.acquire) == 1) return;
+    if (s.status.load(.acquire) != 0) return;
     s.* = .{ .purpose = .save_as, .doc_instance = doc.instance_id, .close_after = close_after, .quit_after = quit_after };
     s.status.store(1, .release);
     const name = if (doc.path) |p| std.fs.path.basename(p) else "untitled";
-    sdl.dialog.showSaveFile(PathPrompt, callback, s, app.window, null, location(app, s, name));
+    app.window.app.prompt_for_new_path(app.workspace.root, name, s, saveResult);
+}
+
+fn inWindowSave(app: *App, close_after: bool, quit_after: bool) !void {
+    try app.pathDialog(.save);
+    app.close_after_save = close_after;
+    app.quit_after_save = quit_after;
+}
+
+pub fn finishInWindowSave(app: *App) !void {
+    const close_after = app.close_after_save;
+    const quit_after = app.quit_after_save;
+    app.close_after_save = false;
+    app.quit_after_save = false;
+    if (close_after) {
+        try app.closePaneItem(app.workspace.active);
+        app.panePresentation().syntax_document = null;
+    }
+    if (quit_after) try continueQuit(app);
 }
 
 fn documentIndex(app: *App, instance: u64) ?usize {
@@ -92,7 +108,17 @@ pub fn poll(app: *App) !void {
     const s = &app.path_prompt;
     if (s.status.load(.acquire) != 2) return;
     s.status.store(0, .release);
-    if (s.result_len == 0) return; // cancelled
+    if (s.unavailable) {
+        app.redraw_requested = true;
+        if (s.purpose != .save_as) return app.pathDialog(.open);
+        app.workspace.active = documentIndex(app, s.doc_instance) orelse return;
+        return inWindowSave(app, s.close_after, s.quit_after);
+    }
+    if (s.result_len == 0) {
+        if (s.quit_after) @import("workspace_windows.zig").Session.cancelClose(app);
+        return;
+    }
+    app.redraw_requested = true;
     var paths = std.mem.splitScalar(u8, s.result[0 .. s.result_len - 1], 0);
     switch (s.purpose) {
         .open_files => while (paths.next()) |path| {
@@ -111,7 +137,7 @@ pub fn poll(app: *App) !void {
             try app.workspace.saveWithExpectation(path, expectation);
             app.refreshProject() catch {};
             app.notice("Saved {s}", .{std.fs.path.basename(path)});
-            if (s.close_after) try app.workspace.closeActive();
+            if (s.close_after) try app.closePaneItem(app.workspace.active);
             if (s.quit_after) try continueQuit(app);
         },
     }
@@ -120,76 +146,64 @@ pub fn poll(app: *App) !void {
 /// Pane close of document `index`: prompt when dirty (Zed `close_item_by_id`).
 pub fn closeItem(app: *App, index: usize) !void {
     if (index >= app.workspace.documents.items.len) return;
-    app.workspace.active = index;
-    if (app.workspace.documents.items[index].dirty()) return prompt.closeItem(app, index);
-    try app.workspace.closeActive();
-    app.syntax_doc = std.math.maxInt(usize);
+    if (app.workspace.documents.items[index].dirty() and !app.pane_views.shared(app.workspace.documents.items[index].instance_id)) {
+        try app.selectPaneTab(index);
+        return prompt.closeItem(app, index);
+    }
+    try app.closePaneItem(index);
+    app.panePresentation().syntax_document = null;
 }
 
-/// Close every document for which `keep` returns false; dirty ones are prompted for
-/// together (Save all / Discard all) when there is more than one, as Zed's pane does.
-pub fn closeWhere(app: *App, ctx: anytype, comptime keep: fn (@TypeOf(ctx), usize) bool) !void {
-    var dirty: usize = 0;
-    var last_dirty: usize = 0;
-    for (app.workspace.documents.items, 0..) |*d, i| if (!keep(ctx, i) and d.dirty()) {
-        dirty += 1;
-        last_dirty = i;
-    };
-    // Mark the documents to close (by instance id); the prompt answer re-reads the marks.
-    app.close_count = 0;
-    for (app.workspace.documents.items, 0..) |*d, i| if (!keep(ctx, i) and app.close_count < app.close_ids.len) {
-        app.close_ids[app.close_count] = d.instance_id;
-        app.close_count += 1;
-    };
-    if (dirty > 1) return prompt.saveDirty(app, false);
-    if (dirty == 1) {
-        closeMarkedClean(app);
-        return closeItem(app, documentIndex(app, app.workspace.documents.items[last_dirty].instance_id) orelse return);
-    }
-    closeMarkedClean(app);
-}
 fn marked(app: *const App, instance: u64) bool {
     return std.mem.indexOfScalar(u64, app.close_ids[0..app.close_count], instance) != null;
 }
+pub fn scopeIncludesChanges(app: *const App, instance: u64, all: bool) bool {
+    return all or (marked(app, instance) and !app.pane_views.shared(instance));
+}
 fn closeMarkedClean(app: *App) void {
+    const pane = app.pane_views.active;
     var i = app.workspace.documents.items.len;
     while (i > 0) {
         i -= 1;
         const d = &app.workspace.documents.items[i];
-        if (!marked(app, d.instance_id) or d.dirty()) continue;
-        app.workspace.active = i;
-        app.workspace.closeActive() catch {};
+        if (!marked(app, d.instance_id) or (d.dirty() and !app.pane_views.shared(d.instance_id))) continue;
+        app.closePaneItem(i) catch {};
+        if (app.pane_views.active != pane) break;
     }
-    app.workspace.active = @min(app.workspace.active, app.workspace.documents.items.len -| 1);
-    app.syntax_doc = std.math.maxInt(usize);
+    app.panePresentation().syntax_document = null;
 }
 
 pub const CloseMode = enum { all, clean, others, left, right };
-const Keep = struct {
-    mode: CloseMode,
-    pivot: usize,
-    fn keep(k: Keep, i: usize) bool {
-        return switch (k.mode) {
-            .all, .clean => false,
-            .others => i == k.pivot,
-            .left => i >= k.pivot,
-            .right => i <= k.pivot,
+/// Close matching views in pane order, protecting pinned tabs by default.
+pub fn closeTabs(app: *App, mode: CloseMode, pivot: usize, close_pinned: bool) !void {
+    if (app.paneTabCount() == 0) return;
+    const pivot_slot = app.paneSlot(pivot) orelse return;
+    const first = if (close_pinned) 0 else app.panePinnedCount();
+    var dirty: usize = 0;
+    var last_dirty: ?u64 = null;
+    app.close_count = 0;
+    for (first..app.paneTabCount()) |slot| {
+        const index = app.paneTabIndex(slot) orelse continue;
+        const doc = &app.workspace.documents.items[index];
+        const include = switch (mode) {
+            .all => true,
+            .clean => !doc.dirty(),
+            .others => slot != pivot_slot,
+            .left => slot < pivot_slot,
+            .right => slot > pivot_slot,
         };
+        if (!include) continue;
+        if (app.close_count == app.close_ids.len) break;
+        app.close_ids[app.close_count] = doc.instance_id;
+        app.close_count += 1;
+        if (doc.dirty() and !app.pane_views.shared(doc.instance_id)) {
+            dirty += 1;
+            last_dirty = doc.instance_id;
+        }
     }
-};
-/// `pane::Close{All,Clean,Other}Items`, `CloseItemsToThe{Left,Right}` relative to `pivot`.
-pub fn closeTabs(app: *App, mode: CloseMode, pivot: usize) !void {
-    const k: Keep = .{ .mode = mode, .pivot = pivot };
-    if (mode == .clean) {
-        app.close_count = 0;
-        for (app.workspace.documents.items) |*d| if (app.close_count < app.close_ids.len) {
-            app.close_ids[app.close_count] = d.instance_id;
-            app.close_count += 1;
-        };
-        closeMarkedClean(app);
-        return;
-    }
-    try closeWhere(app, k, Keep.keep);
+    if (dirty > 1) return prompt.saveDirty(app, false);
+    closeMarkedClean(app);
+    if (last_dirty) |id| return closeItem(app, documentIndex(app, id) orelse return);
 }
 
 /// `zed::Quit`: one dirty item gets the per-item prompt, several the "save all" one.
@@ -204,9 +218,13 @@ pub fn quit(app: *App) !void {
         app.running = false;
         return;
     }
+    if (!app.quitting) {
+        app.active_before_quit = if (app.workspace.currentOrNull()) |doc| doc.instance_id else null;
+        app.pane_before_quit = app.pane_views.active;
+    }
     app.quitting = true;
     if (dirty == 1) {
-        app.workspace.active = index;
+        try app.selectInOwningPane(index);
         return prompt.closeItem(app, index);
     }
     prompt.saveDirty(app, true);
@@ -217,11 +235,11 @@ fn continueQuit(app: *App) !void {
 }
 
 /// Saves every dirty document with a path; returns the number left (untitled).
-fn saveAllWithPaths(app: *App) !usize {
+fn saveAllWithPaths(app: *App, all: bool) !usize {
     const active = app.workspace.active;
-    defer app.workspace.active = @min(active, app.workspace.documents.items.len -| 1);
+    defer app.workspace.active = active;
     var untitled: usize = 0;
-    for (app.workspace.documents.items, 0..) |*d, i| if (d.dirty()) {
+    for (app.workspace.documents.items, 0..) |*d, i| if (d.dirty() and scopeIncludesChanges(app, d.instance_id, all)) {
         if (d.path == null) {
             untitled += 1;
             continue;
@@ -231,37 +249,44 @@ fn saveAllWithPaths(app: *App) !usize {
     };
     return untitled;
 }
-fn firstUntitledDirty(app: *App) ?usize {
-    for (app.workspace.documents.items, 0..) |*d, i| if (d.dirty() and d.path == null) return i;
+fn firstUntitledDirty(app: *App, all: bool) ?usize {
+    for (app.workspace.documents.items, 0..) |*d, i| if (d.dirty() and d.path == null and scopeIncludesChanges(app, d.instance_id, all)) return i;
     return null;
 }
 
 pub fn promptAnswered(app: *App, p: prompt.Prompt, index: usize) !void {
     switch (p.kind) {
+        .replace_file => |replace| {
+            app.workspace.active = documentIndex(app, replace.instance) orelse return;
+            try app.workspace.saveWithExpectation(p.pathText(), replace.expectation);
+            app.refreshProject() catch |err| app.notice("Saved; project refresh: {s}", .{@errorName(err)});
+            try finishInWindowSave(app);
+        },
         .close_item => |doc_index| {
             if (doc_index >= app.workspace.documents.items.len) return;
             app.workspace.active = doc_index;
             const doc = &app.workspace.documents.items[doc_index];
             if (index == 0) {
                 // Save: untitled buffers ask for a path first (Zed `save_item` -> SaveAs).
-                if (doc.path == null) return saveAs(app, true, app.quitting);
+                if (doc.path == null) return saveAs(app, !app.quitting, app.quitting);
                 try app.workspace.save(null);
             } else doc.saved_revision = doc.revision; // Don't Save
-            try app.workspace.closeActive();
-            app.syntax_doc = std.math.maxInt(usize);
-            if (app.quitting) try continueQuit(app);
+            if (app.quitting) return continueQuit(app);
+            try app.closePaneItem(app.workspace.active);
+            app.panePresentation().syntax_document = null;
         },
         .close_dirty, .quit => {
+            const all = p.kind == .quit;
             if (index == 0) {
-                if (try saveAllWithPaths(app) > 0) {
+                if (try saveAllWithPaths(app, all) > 0) {
                     // Untitled buffers each need a path; ask for the first one.
-                    if (firstUntitledDirty(app)) |i| {
-                        app.workspace.active = i;
+                    if (firstUntitledDirty(app, all)) |i| {
+                        try app.selectInOwningPane(i);
                         return saveAs(app, p.kind == .close_dirty, p.kind == .quit);
                     }
                 }
             } else for (app.workspace.documents.items) |*d| {
-                d.saved_revision = d.revision;
+                if (scopeIncludesChanges(app, d.instance_id, all)) d.saved_revision = d.revision;
             }
             if (p.kind == .quit) {
                 app.running = false;
@@ -291,7 +316,7 @@ pub fn removeEntry(app: *App, absolute: []const u8, trash: bool) !void {
         app.workspace.active = i;
         try app.workspace.closeActive();
     }
-    app.syntax_doc = std.math.maxInt(usize);
+    app.panePresentation().syntax_document = null;
     try app.refreshProject();
 }
 
